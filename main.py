@@ -3,7 +3,8 @@
 
 Pipeline: Spotify taste -> Last.fm similar (high-confidence) -> scan Metal
 Archives -> normalized-name match -> ntfy push, one per new release. The same
-taste/similar sets also drive an opt-in concert scan of Eventim (ADR-0008).
+taste/similar sets also drive an opt-in concert scan of Eventim (ADR-0008). Either
+feed can be switched off on its own: RELEASES_ENABLED / CONCERT_CITIES (ADR-0009).
 
 Commands:
   python main.py run       # loop forever (default; container entrypoint)
@@ -19,6 +20,10 @@ from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from spotipy.cache_handler import CacheFileHandler
 
 SCOPES = "user-top-read user-library-read playlist-read-private playlist-read-collaborative"
+
+
+def _env_bool(v):
+    return str(v).strip().lower() not in ("", "0", "false", "no", "off")
 
 
 class Cfg:
@@ -44,6 +49,9 @@ class Cfg:
         # this modest score floor. Set to 0 to restore the old score-free consensus (legacy OR).
         self.consensus_score_min = float(e("SIMILAR_CONSENSUS_SCORE_MIN", "0.3"))
         self.similar_limit = int(e("SIMILAR_LIMIT", "50"))
+        # ADR-0009: releases are on by default; set false to run concerts-only. The taste
+        # refresh still runs either way — concert matching needs the same taste/similar sets.
+        self.releases_enabled = _env_bool(e("RELEASES_ENABLED", "true"))
         # Concerts (ADR-0008, opt-in). Eventim's geo filter is city-based, not a radius,
         # so "near me" is a list of cities. Empty CONCERT_CITIES disables the feature.
         self.concert_cities = [c.strip() for c in e("CONCERT_CITIES", "").split(",") if c.strip()]
@@ -582,6 +590,13 @@ def run_concerts(con, taste_norm, similar):
     # main error path. Runs only when CONCERT_CITIES is set.
     if not CFG.concert_cities:
         return
+    if not taste_norm and kv_get(con, "concerts_initialized") is None:
+        # Same trap as review #8 on the release side: seeding on an empty taste (auth not
+        # done yet) marks nothing, then the whole lookahead window floods as "new" once
+        # auth works. The release seed guard used to cover this by aborting the cycle
+        # first; in concerts-only mode (ADR-0009) there is no release seed to hide behind.
+        log("first concert run but taste is empty (auth not done?) — not seeding yet")
+        return
     try:
         events = scan_concerts()
     except Exception as ex:
@@ -622,10 +637,9 @@ def run_concerts(con, taste_norm, similar):
     con.commit()
 
 
-def cycle(con):
-    log("cycle start")
-    taste, similar = refresh_taste_if_stale(con)
-    taste_norm = norm_set(taste)
+def run_releases(con, taste, taste_norm, similar):
+    """The Metal Archives half of a cycle. Returns False if the cycle should abort
+    (first run with an empty taste — see below), True otherwise."""
     releases = scan_releases()
     known, disc = match(releases, taste_norm, similar)
 
@@ -637,7 +651,7 @@ def cycle(con):
         # or the whole lookback window floods as "new" once auth is fixed.
         if not taste:
             log("first run but taste is empty (auth not done?) — not seeding yet")
-            return
+            return False
         for r in known + disc:
             mark_seen(con, r["url"])
         kv_set(con, "initialized", True)
@@ -656,6 +670,22 @@ def cycle(con):
                 mark_seen(con, r["url"])
         log(f"scan: {len(releases)} releases -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery")
+    return True
+
+
+def cycle(con):
+    log("cycle start")
+    taste, similar = refresh_taste_if_stale(con)
+    taste_norm = norm_set(taste)
+
+    if CFG.releases_enabled:
+        if not run_releases(con, taste, taste_norm, similar):
+            return
+    else:
+        # ADR-0009: concerts-only. Metal Archives is never touched; the `initialized`
+        # seed gate stays unset, so flipping releases back on seeds silently once
+        # instead of flooding the window.
+        log("releases disabled (RELEASES_ENABLED=false) — concerts only")
 
     run_concerts(con, taste_norm, similar)
 
@@ -684,6 +714,9 @@ def require_env():
         "LASTFM_API_KEY": CFG.lastfm_key, "NTFY_TOPIC": CFG.ntfy_topic}.items() if not v]
     if missing:
         sys.exit("Missing required env: " + ", ".join(missing) + " (see .env.example)")
+    if not CFG.releases_enabled and not CFG.concert_cities:
+        sys.exit("RELEASES_ENABLED=false and CONCERT_CITIES is empty — nothing to notify "
+                 "about. Set CONCERT_CITIES (see .env.example) or re-enable releases.")
 
 
 # ------------------------------------------------------------------ selftest
@@ -691,6 +724,10 @@ def selftest():
     assert normalize("The Ökämp Band!") == "okampband", normalize("The Ökämp Band!")
     assert normalize("Mötley Crüe") == "motleycrue"
     assert norm_set(["Аркона", "Metallica", "The Who"]) == {"metallica", "who"}  # #2
+
+    # ADR-0009: only an explicit falsey word turns releases off; unset stays on.
+    assert _env_bool("true") and _env_bool("1") and _env_bool("anything")
+    assert not any(_env_bool(v) for v in ("false", "False", " FALSE ", "0", "no", "off", ""))
 
     row = ['<a href="https://x/bands/Metallica/125">Metallica</a>',
            '<a href="https://x/albums/Metallica/72_Seasons/1052540">72 Seasons</a>',

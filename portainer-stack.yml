@@ -18,6 +18,9 @@ services:
       # stack's env-var section if you registered a different one.
       SPOTIFY_REDIRECT_URI: ${SPOTIFY_REDIRECT_URI:-http://127.0.0.1:8888/callback}
       # NTFY_URL: http://ntfy:80        # only if you self-host ntfy in this stack
+      # Releases are on unless you set RELEASES_ENABLED=false in the stack's env-var
+      # section, which gives you concerts-only (ADR-0009) — needs CONCERT_CITIES too.
+      RELEASES_ENABLED: ${RELEASES_ENABLED:-true}
       # Concerts (ADR-0008, opt-in): set CONCERT_CITIES in the stack's env-var section
       # to a comma-separated list of cities to enable. Empty = feature off.
       CONCERT_CITIES: ${CONCERT_CITIES:-}

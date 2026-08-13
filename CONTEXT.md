@@ -30,6 +30,11 @@ code, ADRs, and notifications. Don't drift to synonyms.
   Taste set (known-artist Concert) and the high-confidence Similar set (discovery
   Concert). Opt-in via `CONCERT_CITIES`; "near me" is a **list of cities**, because
   Eventim's geo filter is city-based, not a radius (ADR-0008).
+- **Feed** — one of the two independently switchable sources of Notifications:
+  the **release feed** (Metal Archives, on by default, off with
+  `RELEASES_ENABLED=false`) and the **concert feed** (Eventim, off by default, on
+  with `CONCERT_CITIES`). Both match against the same Taste and Similar sets, so
+  the taste refresh runs whenever either feed is on (ADR-0009).
 - **Seen set** — Releases and Concerts already notified, so we never notify the
   same one twice. A Concert's identity is the show (date + city + headliner), not
   the ticket product, since Eventim lists one show under several product ids.

@@ -99,6 +99,23 @@ CONCERT_CITIES=Bochum,Dortmund,Essen,Oberhausen,Köln
 - Eventim's API is undocumented/reverse-engineered, so it can break if they change
   it; a scan failure alerts once and never blocks the release scan (ADR-0008).
 
+### Concerts only, no releases
+
+Set **`RELEASES_ENABLED=false`** alongside `CONCERT_CITIES` and you get concert
+pushes and nothing else — Metal Archives is never scanned (ADR-0009):
+
+```bash
+RELEASES_ENABLED=false
+CONCERT_CITIES=Bochum,Dortmund,Essen,Oberhausen,Köln
+```
+
+Spotify and Last.fm are still required and still refresh on schedule: concert
+matching runs against the same taste + similar-band sets. Setting it false with no
+`CONCERT_CITIES` notifies about nothing, so the container exits and tells you.
+
+Switching releases back on later seeds silently once (like a fresh install) rather
+than firing everything in the window at you.
+
 ## Notes
 
 - **Spotify re-auth ~every 6 months.** Spotify expires refresh tokens; when that
