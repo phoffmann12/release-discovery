@@ -2,7 +2,9 @@
 
 Pushes an [ntfy](https://ntfy.sh) notification for new metal releases on
 [Metal Archives](https://www.metal-archives.com/) that match your Spotify taste —
-both bands you already listen to and high-confidence similar bands. Optionally does
+both bands you already listen to and high-confidence similar bands. Only **rock and
+metal** artists count: everything else in your Spotify is filtered out by a
+[genre gate](#genre-gate-rock--metal-only). Optionally does
 the same for **upcoming concerts** near you, from Eventim (see
 [Concerts](#concerts-optional)).
 
@@ -115,6 +117,27 @@ matching runs against the same taste + similar-band sets. Setting it false with 
 
 Switching releases back on later seeds silently once (like a fresh install) rather
 than firing everything in the window at you.
+
+## Genre gate (rock & metal only)
+
+Your Spotify library contains more than rock and metal, and Eventim lists everything.
+So every artist — yours and the similar ones — is checked against its Last.fm tags
+first (ADR-0010): it passes only if rock/metal is its **dominant** genre, i.e. its
+strongest rock/metal tag is a real one and no other genre (pop, hip-hop, electronic,
+schlager, …) outweighs it. On by default.
+
+```bash
+python main.py genre "Electric Callboy" "Taylor Swift"   # tags + PASS/DROP, needs LASTFM_API_KEY
+```
+
+- The first taste refresh after enabling takes longer (one extra Last.fm call per
+  artist); tags are then cached for 30 days. The log line `genre gate (taste): …`
+  tells you how many artists passed, were untagged, or were dropped.
+- Bands Last.fm has no tags for still produce **release** pushes (being on Metal
+  Archives is proof enough) but never concert pushes.
+- Too strict or too loose? Tune `GENRE_ALLOW` / `GENRE_BLOCK` / `GENRE_MIN_WEIGHT`
+  (see `.env.example`); a change takes effect on the next cycle. `GENRE_FILTER=false`
+  switches the gate off.
 
 ## Notes
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Metal-release notifier. See CONTEXT.md + docs/adr/ for the design.
 
-Pipeline: Spotify taste -> Last.fm similar (high-confidence) -> scan Metal
-Archives -> normalized-name match -> ntfy push, one per new release. The same
+Pipeline: Spotify taste -> genre gate (Last.fm tags: rock/metal only, ADR-0010) ->
+Last.fm similar (high-confidence, gated too) -> scan Metal Archives ->
+normalized-name match -> ntfy push, one per new release. The same
 taste/similar sets also drive an opt-in concert scan of Eventim (ADR-0008). Either
 feed can be switched off on its own: RELEASES_ENABLED / CONCERT_CITIES (ADR-0009).
 
@@ -11,6 +12,7 @@ Commands:
   python main.py once      # one scan cycle, then exit
   python main.py auth      # one-time interactive Spotify login
   python main.py selftest  # run the built-in asserts
+  python main.py genre "Band" ["Band 2" ...]   # show Last.fm tags + genre-gate verdict
 """
 import os, sys, re, json, html, time, sqlite3, unicodedata, datetime
 import requests
@@ -24,6 +26,24 @@ SCOPES = "user-top-read user-library-read playlist-read-private playlist-read-co
 
 def _env_bool(v):
     return str(v).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+# ADR-0010 genre gate defaults. All three lists are lowercase SUBSTRING keywords matched
+# against Last.fm tag names. A tag is classified in this order: look-alike -> ignored,
+# allow -> counts for the artist, block -> counts against, anything else -> neutral.
+GENRE_ALLOW = ("rock,metal,punk,grunge,post-hardcore,melodic hardcore,deathcore,grindcore,"
+               "doom,sludge,stoner,thrash,djent,screamo,crust,nwobhm,visual kei,"
+               "neue deutsche h")
+# Tags that merely CONTAIN an allow keyword but are a different genre. Bare "hardcore" is
+# deliberately not an allow keyword at all: on Last.fm it is as much gabber as it is punk.
+GENRE_LOOKALIKE = "cyberpunk,steampunk,daft punk,rocksteady,lovers rock,punk rap"
+GENRE_BLOCK = ("pop,hip-hop,hip hop,hiphop,rap,rnb,r&b,soul,funk,electro,dance,house,techno,"
+               "trance,edm,dubstep,drum and bass,hardstyle,gabber,schlager,country,reggae,"
+               "jazz,classical,soundtrack,singer-songwriter,folk,latin,disco,comedy")
+
+
+def _env_list(v):
+    return [x.strip().lower() for x in v.split(",") if x.strip()]
 
 
 class Cfg:
@@ -49,6 +69,17 @@ class Cfg:
         # this modest score floor. Set to 0 to restore the old score-free consensus (legacy OR).
         self.consensus_score_min = float(e("SIMILAR_CONSENSUS_SCORE_MIN", "0.3"))
         self.similar_limit = int(e("SIMILAR_LIMIT", "50"))
+        # ADR-0010: genre gate. `e(...) or default` on purpose — a compose file passing an
+        # unset variable through as "" must mean "default", not "empty list".
+        self.genre_filter = _env_bool(e("GENRE_FILTER", "") or "true")
+        self.genre_allow = _env_list(e("GENRE_ALLOW", "") or GENRE_ALLOW)
+        self.genre_lookalike = _env_list(e("GENRE_LOOKALIKE", "") or GENRE_LOOKALIKE)
+        self.genre_block = _env_list(e("GENRE_BLOCK", "") or GENRE_BLOCK)
+        self.genre_min_weight = int(e("GENRE_MIN_WEIGHT", "") or 30)
+        self.genre_tags_ttl_days = float(e("GENRE_TAGS_TTL_DAYS", "") or 30)
+        # Changing any gate setting must invalidate the cached taste/similar sets.
+        self.genre_sig = json.dumps([self.genre_allow, self.genre_lookalike, self.genre_block,
+                                     self.genre_min_weight]) if self.genre_filter else "off"
         # ADR-0009: releases are on by default; set false to run concerts-only. The taste
         # refresh still runs either way — concert matching needs the same taste/similar sets.
         self.releases_enabled = _env_bool(e("RELEASES_ENABLED", "true"))
@@ -175,10 +206,10 @@ class _LastfmTransient(Exception):
     """A Last.fm response worth retrying rather than aborting the whole refresh on."""
 
 
-def _lastfm_similar(artist):
+def _lastfm_get(method, artist, **extra):
     r = SESSION.get("https://ws.audioscrobbler.com/2.0/", timeout=30, params={
-        "method": "artist.getsimilar", "artist": artist, "api_key": CFG.lastfm_key,
-        "format": "json", "limit": CFG.similar_limit, "autocorrect": 1})
+        "method": method, "artist": artist, "api_key": CFG.lastfm_key,
+        "format": "json", "autocorrect": 1, **extra})
     r.raise_for_status()
     try:
         data = r.json()
@@ -187,10 +218,19 @@ def _lastfm_similar(artist):
         # pressure or a transient hiccup). Retrying beats killing a refresh that's
         # already made thousands of calls — one bad body must not black out the cycle.
         raise _LastfmTransient(f"non-JSON body ({len(r.content)} bytes)")
+    if isinstance(data, dict) and data.get("error") == 6:
+        # "The artist you supplied could not be found" — a definitive answer, not a
+        # hiccup. Retrying it 4x per unknown artist only burns time.
+        return {}
     if isinstance(data, dict) and data.get("error"):
         # Documented error envelope, e.g. {"error": 29, "message": "Rate Limit Exceeded"}.
         raise _LastfmTransient(f"api error {data['error']}: {data.get('message', '')}")
-    sim = data.get("similarartists", {}).get("artist", [])
+    return data if isinstance(data, dict) else {}
+
+
+def _lastfm_similar(artist):
+    data = _lastfm_get("artist.getsimilar", artist, limit=CFG.similar_limit)
+    sim = (data.get("similarartists") or {}).get("artist", [])
     if isinstance(sim, dict):  # Last.fm returns a bare object (not a list) for a single hit
         sim = [sim]
     out = []
@@ -203,11 +243,27 @@ def _lastfm_similar(artist):
     return out
 
 
-def _lastfm_similar_retry(artist, attempts=4):
+def _lastfm_toptags(artist):
+    """[(tag, weight)] strongest first. Last.fm normalizes weights so the top tag is 100."""
+    data = _lastfm_get("artist.gettoptags", artist)
+    tags = (data.get("toptags") or {}).get("tag", [])
+    if isinstance(tags, dict):  # same bare-object quirk as getsimilar
+        tags = [tags]
+    out = []
+    for t in tags:
+        try:
+            out.append((str(t["name"]), int(t.get("count") or 0)))
+        except (KeyError, TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: -x[1])
+    return out[:20]  # the tail is weight-0 noise; no need to cache it
+
+
+def _lastfm_retry(fn, artist, attempts=4):
     delay = 1.0
     for i in range(attempts):
         try:
-            return _lastfm_similar(artist)
+            return fn(artist)
         except (_LastfmTransient, requests.RequestException):
             if i == attempts - 1:
                 raise
@@ -219,7 +275,7 @@ def fetch_similar(taste_names):
     cand, failed = {}, 0
     for artist in taste_names:
         try:
-            pairs = _lastfm_similar_retry(artist)
+            pairs = _lastfm_retry(_lastfm_similar, artist)
         except Exception:
             # One artist that still fails after retries is skipped, not fatal: a partial
             # Similar set is far better than falling all the way back to (often empty)
@@ -255,6 +311,74 @@ def high_confidence(cand, taste_norm):
         consensus = len(e["sources"]) >= CFG.consensus and e["score"] >= CFG.consensus_score_min
         if strong or consensus:
             out[nn] = {"name": e["name"], "sources": sorted(e["sources"])}
+    return out
+
+
+# --------------------------------------------------------------- genre gate
+# ADR-0010. The Spotify taste set is everything the account ever touched — party
+# playlists, pop, hip-hop — and without a gate all of it (plus its similar artists) is
+# matched against Eventim, which has no genre notion of its own. So every artist, taste
+# and similar alike, must look like rock/metal on Last.fm before it may match anything.
+def _tag_kind(tag):
+    t = tag.lower().strip()
+    if any(k in t for k in CFG.genre_lookalike):
+        return None
+    if any(k in t for k in CFG.genre_allow):
+        return "allow"   # checked before block: "pop punk", "rap metal", "folk rock" are ours
+    if any(k in t for k in CFG.genre_block):
+        return "block"
+    return None
+
+
+def genre_verdict(tags):
+    """True = rock/metal, False = something else, None = Last.fm has no tags (unknown).
+    Rock/metal means: the strongest allowed tag is a real tag (>= GENRE_MIN_WEIGHT of 100),
+    not a stray one, AND no blocked genre outweighs it. The second half is what keeps out
+    the pop act that also carries "pop rock" somewhere down its list."""
+    if not tags:
+        return None
+    allow = max((w for n, w in tags if _tag_kind(n) == "allow"), default=0)
+    block = max((w for n, w in tags if _tag_kind(n) == "block"), default=0)
+    return allow >= CFG.genre_min_weight and allow >= block
+
+
+def artist_tags(con, name):
+    """Last.fm top tags for one artist, cached in the state DB (tags barely move, and a
+    2.4k-artist taste set is 10+ minutes of throttled calls). Raises on a Last.fm failure
+    — failures are never cached."""
+    key = normalize(name) or name.strip().lower()
+    row = con.execute("SELECT tags, ts FROM tags WHERE nn=?", (key,)).fetchone()
+    if row and _age_hours(row[1]) < CFG.genre_tags_ttl_days * 24:
+        return [tuple(t) for t in json.loads(row[0])]
+    tags = _lastfm_retry(_lastfm_toptags, name)
+    time.sleep(0.25)  # same courtesy as fetch_similar
+    con.execute("INSERT OR REPLACE INTO tags(nn, tags, ts) VALUES(?, ?, ?)",
+                (key, json.dumps(tags), now_iso()))
+    return tags
+
+
+def genre_gate(con, names, what):
+    """{name: True | None} for the artists that pass. None = untagged: kept for the
+    release feed only, where a Metal Archives hit is itself the genre proof; the concert
+    feed has no such proof and drops them (see cycle)."""
+    out, dropped, failed = {}, 0, 0
+    for i, name in enumerate(names):
+        try:
+            verdict = genre_verdict(artist_tags(con, name))
+        except Exception:
+            failed += 1      # treated as untagged this round, retried on the next refresh
+            verdict = None
+        if verdict is False:
+            dropped += 1
+        else:
+            out[name] = verdict
+        if i % 200 == 199:
+            con.commit()     # keep the tag cache if a long first run gets interrupted
+    con.commit()
+    untagged = sum(1 for v in out.values() if v is None)
+    log(f"genre gate ({what}): {len(names)} artists -> {len(out) - untagged} rock/metal, "
+        f"{untagged} untagged (releases only), {dropped} dropped"
+        + (f", {failed} Last.fm failures" if failed else ""))
     return out
 
 
@@ -476,6 +600,7 @@ def db():
     con = sqlite3.connect(CFG.db)
     con.execute("CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS tags(nn TEXT PRIMARY KEY, tags TEXT, ts TEXT)")
     return con
 
 
@@ -553,15 +678,30 @@ def _nag_reauth(con):
 
 def refresh_taste_if_stale(con):
     ts = kv_get(con, "taste_ts")
-    if ts and _age_hours(ts) < CFG.ttl and kv_get(con, "taste") is not None:
+    # genre_sig: a changed (or newly introduced) genre gate invalidates the cached sets
+    # right away instead of serving unfiltered taste for up to TASTE_TTL_HOURS.
+    if (ts and _age_hours(ts) < CFG.ttl and kv_get(con, "taste") is not None
+            and kv_get(con, "genre_sig") == CFG.genre_sig):
         return kv_get(con, "taste"), kv_get(con, "similar")
     cached_taste, cached_similar = kv_get(con, "taste"), kv_get(con, "similar") or {}
     try:
         log("refreshing taste: fetching Spotify library")
         taste = fetch_taste(_spotify())
+        untagged = []
+        if CFG.genre_filter:
+            log(f"taste: {len(taste)} Spotify artists; genre-gating via Last.fm tags "
+                f"(cached after the first run)")
+            passed = genre_gate(con, taste, "taste")
+            taste = sorted(passed)
+            untagged = [n for n, v in passed.items() if v is None]
         log(f"taste: {len(taste)} artists; querying Last.fm similar "
             f"(~{len(taste) * 0.25:.0f}s of throttling)")
         similar = high_confidence(fetch_similar(taste), norm_set(taste))
+        if CFG.genre_filter:
+            # Similar artists of a rock band are not all rock; gate them the same way.
+            passed = genre_gate(con, [e["name"] for e in similar.values()], "similar")
+            similar = {nn: e for nn, e in similar.items() if e["name"] in passed}
+            untagged += [n for n, v in passed.items() if v is None]
     except SpotifyOauthError:
         _nag_reauth(con)
         log("spotify token missing or expired; continuing on cached taste")
@@ -576,6 +716,8 @@ def refresh_taste_if_stale(con):
         raise
     kv_set(con, "taste", taste)
     kv_set(con, "similar", similar)
+    kv_set(con, "untagged", sorted(norm_set(untagged)))
+    kv_set(con, "genre_sig", CFG.genre_sig)
     kv_set(con, "taste_ts", now_iso())
     kv_set(con, "reauth_nagged", False)
     con.commit()
@@ -687,7 +829,11 @@ def cycle(con):
         # instead of flooding the window.
         log("releases disabled (RELEASES_ENABLED=false) — concerts only")
 
-    run_concerts(con, taste_norm, similar)
+    # ADR-0010: untagged artists passed the gate only on the strength of "a Metal Archives
+    # hit proves the genre". Eventim proves nothing, so concerts match tagged artists only.
+    untagged = set(kv_get(con, "untagged") or [])
+    run_concerts(con, taste_norm - untagged,
+                 {nn: e for nn, e in similar.items() if nn not in untagged})
 
     kv_set(con, "last_error", "")
     con.commit()
@@ -752,6 +898,18 @@ def selftest():
     assert set(hc) == {"a", "c"}, set(hc)
     assert hc["c"]["sources"] == ["x", "y"]
 
+    # --- genre gate (ADR-0010) ---
+    gv = genre_verdict
+    assert gv([("thrash metal", 100), ("metal", 80), ("seen live", 40)]) is True
+    assert gv([("classic rock", 100), ("rock", 90), ("pop", 60)]) is True      # rock outweighs pop
+    assert gv([("pop", 100), ("female vocalists", 70), ("pop rock", 45)]) is False  # pop outweighs
+    assert gv([("hip-hop", 100), ("rap", 90), ("rap metal", 10)]) is False     # stray tag < min weight
+    assert gv([("pop punk", 100), ("pop", 60)]) is True                        # allow beats "pop" inside the tag
+    assert gv([("hardcore", 100), ("gabber", 80), ("techno", 60)]) is False    # bare hardcore != punk
+    assert gv([("synthwave", 100), ("cyberpunk", 90)]) is False                # look-alike, not punk
+    assert gv([("indie", 100), ("seen live", 50)]) is False                    # tagged, but nothing allowed
+    assert gv([]) is None                                                      # untagged -> unknown
+
     taste_norm = {"metallica"}
     similar = {"slayer": {"name": "Slayer", "sources": ["Metallica"]}}
     rels = [{"bands": ["Metallica"], "album": "x", "url": "1"},
@@ -802,8 +960,18 @@ if __name__ == "__main__":
         cycle(db())
     elif cmd == "selftest":
         selftest()
+    elif cmd == "genre":
+        # Tuning aid: why did (or didn't) an artist pass? Needs only LASTFM_API_KEY.
+        if not CFG.lastfm_key or len(sys.argv) < 3:
+            sys.exit('usage: LASTFM_API_KEY=... python main.py genre "Artist" ["Artist 2" ...]')
+        for name in sys.argv[2:]:
+            tags = _lastfm_retry(_lastfm_toptags, name)
+            verdict = {True: "PASS", False: "DROP", None: "UNTAGGED (releases only)"}[genre_verdict(tags)]
+            print(f"{name}: {verdict}")
+            for t, w in tags[:10]:
+                print(f"  {w:3d}  {t}  [{_tag_kind(t) or '-'}]")
     elif cmd == "run":
         require_env()
         run_loop()
     else:
-        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest)")
+        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest|genre)")

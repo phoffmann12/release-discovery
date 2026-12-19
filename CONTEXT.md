@@ -10,11 +10,19 @@ code, ADRs, and notifications. Don't drift to synonyms.
   single, demo, split, live, compilation, reissue).
 - **Taste set** — the artists derived from the user's Spotify that define "my
   taste": the union of **top artists**, **playlist artists**, and **saved-album
-  artists** (deliberately *not* followed artists). Broad and noisy by design;
-  filtered to real metal bands at match time — an artist with no Metal Archives
-  entry can't produce a match.
+  artists** (deliberately *not* followed artists), **minus everything the Genre
+  gate drops**. What Spotify returns is broad and noisy; the gate is what makes it
+  a rock/metal set.
+- **Genre gate** — the rule that only rock/metal artists may match (ADR-0010):
+  judged from Last.fm top tags, an artist passes iff its strongest allowed tag is
+  a real one and no blocked genre outweighs it. Applied to the Taste set and the
+  Similar set alike.
+- **Untagged artist** — one Last.fm has no tags for. Passes the Genre gate for the
+  release feed only (a Metal Archives hit proves the genre); never matches a
+  Concert.
 - **Similar artist** — an artist related to a Taste-set artist, from **Last.fm**
-  `artist.getSimilar` (ranked, 0–1 match score). See ADR-0002.
+  `artist.getSimilar` (ranked, 0–1 match score). See ADR-0002. Must pass the
+  Genre gate itself — a rock band's neighbours are not all rock.
 - **Known-artist match** — a Release whose band is in the Taste set. Serves the
   "never miss a drop" goal. Fires for *all* release types.
 - **Discovery match** — a Release whose band is a **high-confidence** Similar
