@@ -13,6 +13,8 @@ class ApiException(val status: Int, message: String) : Exception(message)
 data class MatchItem(
     val id: String, val kind: String, val match: String, val title: String, val date: String,
     val url: String, val notified: Boolean, val seen: String,
+    /** When the service announced it; empty for silently seeded items. */
+    val notifiedAt: String,
     /** Bands of a release or acts of a concert — the names an override would apply to. */
     val artists: List<String>,
     val type: String, val genre: String, val city: String, val venue: String,
@@ -23,6 +25,8 @@ data class MatchItem(
 }
 
 data class Status(
+    /** The service's clock — cursors are compared against its timestamps, not the phone's. */
+    val now: String,
     val running: Boolean, val nextScan: String, val lastCycle: String, val tasteRefreshed: String,
     val lastError: String, val concertLastError: String, val spotifyReauthNeeded: Boolean,
     val lastLog: String, val releasesEnabled: Boolean, val concertCities: List<String>,
@@ -118,7 +122,7 @@ class Api(baseUrl: String, private val token: String) {
         val o = request("GET", "/api/status")
         val c = o.getJSONObject("counts")
         return Status(
-            o.getBoolean("running"), o.str("next_scan"), o.str("last_cycle"), o.str("taste_refreshed"),
+            o.str("now"), o.getBoolean("running"), o.str("next_scan"), o.str("last_cycle"), o.str("taste_refreshed"),
             o.str("last_error"), o.str("concert_last_error"), o.optBoolean("spotify_reauth_needed"),
             o.str("last_log"), o.getBoolean("releases_enabled"), o.getJSONArray("concert_cities").strings(),
             o.getBoolean("genre_filter"), c.keys().asSequence().associateWith { c.getInt(it) },
@@ -126,15 +130,21 @@ class Api(baseUrl: String, private val token: String) {
     }
 
     /** [upcoming]: dated items from today on, soonest first — instead of newest-seen first. */
-    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50): List<MatchItem> {
-        val items = request("GET", "/api/matches" + query(
+    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50): List<MatchItem> =
+        matchList("/api/matches" + query(
             "kind" to kind, "match" to match, "order" to if (upcoming) "date" else "seen",
-            "offset" to offset, "limit" to limit)).getJSONArray("items")
+            "offset" to offset, "limit" to limit))
+
+    /** What the service announced after [since] (a `notified_at`), oldest first. */
+    fun matchesSince(since: String): List<MatchItem> = matchList("/api/matches" + query("since" to since, "limit" to 200))
+
+    private fun matchList(path: String): List<MatchItem> {
+        val items = request("GET", path).getJSONArray("items")
         return (0 until items.length()).map { i ->
             val o = items.getJSONObject(i)
             MatchItem(
                 o.getString("id"), o.getString("kind"), o.getString("match"), o.getString("title"),
-                o.str("date"), o.str("url"), o.optBoolean("notified"), o.str("seen"),
+                o.str("date"), o.str("url"), o.optBoolean("notified"), o.str("seen"), o.str("notified_at"),
                 (o.optJSONArray("bands") ?: o.optJSONArray("acts")).strings(),
                 o.str("type"), o.str("genre"), o.str("city"), o.str("venue"),
                 o.optJSONArray("sources").strings(),

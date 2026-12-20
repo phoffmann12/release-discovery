@@ -1,5 +1,11 @@
 package io.github.phoffmann12.releasediscovery
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Switch
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -83,6 +89,7 @@ fun StatusScreen(vm: AppViewModel) {
                 if (s.concertCities.isNotEmpty()) Fact("Städte", s.concertCities.joinToString(", "))
             }
         }
+        PushSection(vm)
         Section("Verbindung") {
             Fact("Server", vm.serverUrl)
             TextButton(onClick = { vm.disconnect() }) { Text("Verbindung trennen") }
@@ -95,6 +102,31 @@ fun StatusScreen(vm: AppViewModel) {
                 fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp, softWrap = false,
             )
         }
+    }
+}
+
+@Composable
+private fun PushSection(vm: AppViewModel) {
+    val context = LocalContext.current
+    // Asked only when the switch is turned on, so the system dialog has a visible reason.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) vm.setPush(true) else vm.message = "Ohne die Erlaubnis kann die App nichts melden."
+    }
+    Section("Benachrichtigungen") {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Neue Funde melden", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Die App fragt etwa alle 15 Minuten nach, solange der Server erreichbar ist. Unterwegs ohne VPN kommt alles gesammelt, sobald du wieder im Heimnetz bist.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(vm.pushEnabled, { on ->
+                if (on && !Push.permitted(context) && Build.VERSION.SDK_INT >= 33) ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+                else vm.setPush(on)
+            })
+        }
+        if (vm.pushEnabled) TextButton(onClick = { vm.pollNow() }) { Text("Jetzt prüfen") }
     }
 }
 

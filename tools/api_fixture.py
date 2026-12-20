@@ -61,7 +61,16 @@ releases += [release(2, "Ghost", "Skeletá Live", "Live album", "Heavy/Doom Meta
              release(4, "Obscure Kvlt", "Demo MMXCIX", "Demo", "Raw Black Metal", "January 20th, 2099")]
 m.cycle(con)
 
+
+def announce_one(*_):
+    """SIGUSR1: a new show turns up and gets announced — to try the app's notifications."""
+    shows.append(show(len(shows) + 1, "2099-06-06", "Turbinenhalle", "Megadeth", "Slayer"))
+    m.cycle(m.db())
+
+
 if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGUSR1, announce_one)
     srv = api.start(m, port=int(sys.argv[1]) if len(sys.argv) > 1 else 8787)
     print(f"fixture API on http://0.0.0.0:{srv.server_address[1]}  token: sekrit", flush=True)
     while True:

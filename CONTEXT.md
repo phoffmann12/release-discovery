@@ -30,8 +30,10 @@ code, ADRs, and notifications. Don't drift to synonyms.
   similar to ≥2 taste artists (consensus) *and* a best match ≥0.3 (the consensus
   score floor, ADR-0002 — keeps list-tail co-occurrence from flooding discovery).
   Serves the "find me new bands" goal without flooding.
-- **Notification** — an ntfy push (ADR-0005) announcing matched Release(s) or
-  Concert(s), tagged known-artist or discovery.
+- **Notification** — the announcement of a matched Release or Concert, tagged
+  known-artist or discovery: an ntfy push (ADR-0005), a notification posted by the
+  Companion app when it polls (ADR-0012), or both. An item counts as announced once
+  the service has handed it to its channel(s).
 - **Concert** — an upcoming live event from **Eventim** (ADR-0008) within the
   user's cities and date window, a candidate for a notification. Matched the same
   way as a Release: its performers (Eventim `attractions`) are checked against the

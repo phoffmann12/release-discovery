@@ -690,6 +690,13 @@ def db():
     con.execute("CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, kind TEXT, match TEXT, "
                 "title TEXT, date TEXT, url TEXT, notified INTEGER, data TEXT, ts TEXT)")
     con.execute("CREATE INDEX IF NOT EXISTS items_ts ON items(ts)")
+    # ADR-0012: when the Notification went out — the cursor the app polls on. Added after
+    # the table first shipped, hence the ALTER.
+    if "notified_at" not in [r[1] for r in con.execute("PRAGMA table_info(items)")]:
+        try:
+            con.execute("ALTER TABLE items ADD COLUMN notified_at TEXT")
+        except sqlite3.OperationalError:
+            pass  # another connection added it between the check and the ALTER
     con.execute("CREATE TABLE IF NOT EXISTS overrides(nn TEXT PRIMARY KEY, name TEXT, "
                 "mode TEXT, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS artists(nn TEXT PRIMARY KEY, name TEXT, role TEXT, "
@@ -730,7 +737,8 @@ def record_item(con, kind, match_kind, x, notified):
                 "VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)",
                 (iid, kind, match_kind, title, date, url, json.dumps(data), now_iso()))
     if notified:
-        con.execute("UPDATE items SET notified=1 WHERE id=?", (iid,))
+        con.execute("UPDATE items SET notified=1, notified_at=? WHERE id=? AND notified=0",
+                    (now_iso(), iid))
 
 
 def seen_has(con, rid):
@@ -764,6 +772,10 @@ def _age_hours(ts):
 def notify(title, message, url=None, tags=None):
     """Returns True on delivery. Callers only mark a release seen when this is True,
     so an ntfy outage retries next cycle instead of burying releases (review #1)."""
+    if not CFG.ntfy_topic:
+        # ADR-0012: no ntfy configured — the companion app is the notification channel.
+        # "Delivered" then means "recorded for the app to pick up", so report success.
+        return True
     payload = {"topic": CFG.ntfy_topic, "title": _redact(title), "message": _redact(message)}
     if url:
         payload["click"] = url
@@ -1052,7 +1064,11 @@ def run_loop():
 def require_env():
     missing = [k for k, v in {
         "SPOTIFY_CLIENT_ID": CFG.spotify_id, "SPOTIFY_CLIENT_SECRET": CFG.spotify_secret,
-        "LASTFM_API_KEY": CFG.lastfm_key, "NTFY_TOPIC": CFG.ntfy_topic}.items() if not v]
+        "LASTFM_API_KEY": CFG.lastfm_key}.items() if not v]
+    # ADR-0012: one notification channel is required — ntfy, or the companion app (which
+    # needs the API). Both is fine.
+    if not CFG.ntfy_topic and not CFG.api_token:
+        missing.append("NTFY_TOPIC (or API_TOKEN, to be notified by the companion app)")
     if missing:
         sys.exit("Missing required env: " + ", ".join(missing) + " (see .env.example)")
     # With the API on, both feeds may be off for now — the app can switch one on later.

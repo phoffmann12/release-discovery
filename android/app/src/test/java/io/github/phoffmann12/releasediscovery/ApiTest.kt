@@ -46,6 +46,16 @@ class ApiTest {
         assertTrue(api.log().any { "genre gate" in it })
     }
 
+    @Test fun announcedSince() {
+        assumeTrue(url.isNotEmpty())
+        val all = api.matchesSince("2000-01-01T00:00:00+00:00")
+        assertTrue(all.isNotEmpty() && all.all { it.notified && it.notifiedAt.isNotEmpty() })
+        assertEquals(all.map { it.notifiedAt }.sorted(), all.map { it.notifiedAt })
+        assertEquals(emptyList<MatchItem>(), api.matchesSince(all.last().notifiedAt))
+        assertTrue(api.status().now > all.last().notifiedAt)
+        assertTrue(api.matches("", "", upcoming = false, offset = 0).any { !it.notified && it.notifiedAt.isEmpty() })
+    }
+
     @Test fun artistsAndOverrides() {
         assumeTrue(url.isNotEmpty())
         val dropped = api.artists("", "drop", "swift", 0)

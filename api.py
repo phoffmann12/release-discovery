@@ -5,6 +5,8 @@ or a VPN: it speaks cleartext HTTP, so don't publish the port to the internet.
 
   GET  /api/status                      service state, counts, last error
   GET  /api/matches?kind=&match=&order=&limit=&offset=
+  GET  /api/matches?since=<notified_at>  what was announced after that moment, oldest first
+                                         (the app's notification poll, ADR-0012)
   GET  /api/settings                    effective values, env defaults, which are overridden
   PUT  /api/settings   {key: value|null}   null resets a key to its env default
   GET  /api/artists?role=&verdict=&q=&limit=&offset=
@@ -73,21 +75,26 @@ def matches(m, con, q, body):
     kind = _one(q, "kind", ("release", "concert"))
     match = _one(q, "match", ("known", "discovery"))
     order = _one(q, "order", ("seen", "date")) or "seen"
+    since = q.get("since", [""])[0]
     where, args = [], []
+    if since:   # ISO timestamps from now_iso() sort as text
+        order = "announced"
+        where.append("notified_at>?"); args.append(since)
     if kind:
         where.append("kind=?"); args.append(kind)
     if match:
         where.append("match=?"); args.append(match)
     if order == "date":   # "what's coming up": dated items from today on, soonest first
         where.append("date>=?"); args.append(datetime.date.today().isoformat())
-    sql = ("SELECT id, kind, match, title, date, url, notified, data, ts FROM items"
+    sql = ("SELECT id, kind, match, title, date, url, notified, data, ts, notified_at FROM items"
            + (" WHERE " + " AND ".join(where) if where else "")
-           + (" ORDER BY date ASC, ts DESC" if order == "date" else " ORDER BY ts DESC")
+           + {"date": " ORDER BY date ASC, ts DESC", "announced": " ORDER BY notified_at ASC",
+              "seen": " ORDER BY ts DESC"}[order]
            + " LIMIT ? OFFSET ?")
     rows = con.execute(sql, args + [_int(q, "limit", 50, 1, 200), _int(q, "offset", 0, 0, 10**9)])
     return {"items": [dict(json.loads(data), id=i, kind=k, match=mt, title=t, date=d, url=u,
-                           notified=bool(n), seen=ts)
-                      for i, k, mt, t, d, u, n, data, ts in rows]}
+                           notified=bool(n), seen=ts, notified_at=na or "")
+                      for i, k, mt, t, d, u, n, data, ts, na in rows]}
 
 
 def get_settings(m, con, q, body):

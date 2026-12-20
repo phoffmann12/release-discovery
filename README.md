@@ -17,7 +17,8 @@ Design + decisions: [`CONTEXT.md`](CONTEXT.md) (glossary) and
    Add redirect URI `http://127.0.0.1:8888/callback`. Copy the Client ID + Secret.
 2. **Last.fm API key** (free) — <https://www.last.fm/api/account/create>.
 3. **ntfy** — install the app (iOS/Android/web), pick an unguessable topic name,
-   and subscribe to it. That topic string is your `NTFY_TOPIC`.
+   and subscribe to it. That topic string is your `NTFY_TOPIC`. Optional if you use
+   the [companion app](#companion-app-optional) for notifications instead.
 
 ## Setup
 
@@ -161,6 +162,14 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 On first start enter `http://<host>:8787` and the token. What you save in the app
 overrides the env vars of the container; "reset" in the app goes back to them.
+
+**Notifications from the app instead of ntfy** (ADR-0012). Switch on *Status →
+Benachrichtigungen → Neue Funde melden*. The app then asks the service about every 15
+minutes for newly announced releases and concerts and notifies you itself. It only
+reaches the service on your home network or VPN — while you are away nothing is lost,
+it all arrives once the phone is back. If that is enough for you, remove `NTFY_TOPIC`
+from the stack and uninstall ntfy; keep both if you want pushes immediately and
+everywhere (you then get each one twice).
 
 Develop against canned data instead of the real service:
 

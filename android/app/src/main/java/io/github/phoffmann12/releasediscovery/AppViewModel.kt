@@ -63,9 +63,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() {
+        Push.cancel(getApplication())
+        pushEnabled = false
         prefs.edit().clear().apply()
         serverUrl = ""; token = ""
         matches = emptyList(); artists = emptyList(); settings = null; draft = null; status = null
+    }
+
+    // --------------------------------------------------------- notifications
+    var pushEnabled by mutableStateOf(prefs.getBoolean(Push.ENABLED, false)); private set
+
+    /** Starts from the service's "now": switching this on never replays old matches. */
+    fun setPush(on: Boolean) {
+        if (!on) {
+            Push.cancel(getApplication())
+            prefs.edit().putBoolean(Push.ENABLED, false).remove(Push.CURSOR).apply()
+            pushEnabled = false
+            return
+        }
+        call(block = { it.status() }) {
+            prefs.edit().putBoolean(Push.ENABLED, true).putString(Push.CURSOR, it.now).apply()
+            Push.schedule(getApplication())
+            pushEnabled = true
+            status = it
+        }
+    }
+
+    fun pollNow() {
+        Push.pollNow(getApplication())
+        message = "Prüfung läuft – neue Funde erscheinen als Benachrichtigung."
     }
 
     // ------------------------------------------------------------------ matches
