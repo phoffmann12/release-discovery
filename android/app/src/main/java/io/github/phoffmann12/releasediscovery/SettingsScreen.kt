@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +40,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -58,8 +61,8 @@ fun SettingsScreen(vm: AppViewModel) {
 
     Column(Modifier.fillMaxSize().imePadding()) {
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Section("Genre-Filter") {
                 SwitchRow("Nur Rock und Metal", "Aus: jeder Künstler aus Spotify zählt.", d.genreFilter) { edit { copy(genreFilter = it) } }
@@ -98,8 +101,8 @@ fun SettingsScreen(vm: AppViewModel) {
                 }
             }
         }
-        if (vm.settingsDirty) Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (vm.settingsDirty) Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Hint("Speichern startet sofort einen Scan. Änderungen an Filter oder Ähnlichkeit bauen den Geschmack neu auf – das dauert einige Minuten.")
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(onClick = { vm.discardSettings() }, Modifier.weight(1f), enabled = !vm.settingsBusy) { Text("Verwerfen") }
@@ -148,8 +151,8 @@ private fun StepRow(title: String, value: String, onLess: () -> Unit, onMore: ()
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
         }
-        FilledTonalIconButton(onClick = onLess) { Text("−", style = MaterialTheme.typography.titleLarge) }
-        FilledTonalIconButton(onClick = onMore) { Text("+", style = MaterialTheme.typography.titleLarge) }
+        FilledTonalIconButton(onClick = onLess, Modifier.semantics { contentDescription = "$title verringern" }) { Text("−", style = MaterialTheme.typography.titleLarge) }
+        FilledTonalIconButton(onClick = onMore, Modifier.semantics { contentDescription = "$title erhöhen" }) { Icon(Icons.Default.Add, contentDescription = null) }
     }
 }
 

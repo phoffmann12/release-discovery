@@ -22,6 +22,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** One-shot text for the snackbar. */
     var message by mutableStateOf<String?>(null)
 
+    /** Colours from the wallpaper instead of the app's own; a property of the phone, so it survives a disconnect. */
+    var dynamicColor by mutableStateOf(prefs.getBoolean("dynamic_color", false)); private set
+
+    fun chooseDynamicColor(on: Boolean) {
+        prefs.edit().putBoolean("dynamic_color", on).apply()
+        dynamicColor = on
+    }
+
     private fun describe(e: Exception): String = when {
         e is ApiException && e.status == 401 -> "Der Server lehnt das Token ab."
         e is ApiException -> e.message ?: "Fehler ${e.status}"
@@ -65,7 +73,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         Push.cancel(getApplication())
         pushEnabled = false
-        prefs.edit().clear().apply()
+        prefs.edit().clear().putBoolean("dynamic_color", dynamicColor).apply()
         serverUrl = ""; token = ""
         matches = emptyList(); artists = emptyList(); settings = null; draft = null; status = null
     }
