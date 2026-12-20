@@ -201,6 +201,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- status
     var status by mutableStateOf<Status?>(null); private set
+
+    /** The service has never finished a cycle and is working on it: lists are empty because nothing exists yet. */
+    val firstBuild get() = status?.let { it.running && it.lastCycle.isEmpty() } == true
     var logLines by mutableStateOf(emptyList<String>()); private set
     var statusBusy by mutableStateOf(false); private set
     private var statusFailed = false

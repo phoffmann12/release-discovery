@@ -100,6 +100,8 @@ fun App(vm: AppViewModel) {
         }
     }
     var tab by rememberSaveable { mutableStateOf(Tab.Matches) }
+    // Every screen wants to know whether the service is still on its first cycle.
+    LaunchedEffect(vm.configured) { if (vm.configured) vm.loadStatus(quiet = true) }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val rail = maxWidth >= RAIL_FROM && vm.configured

@@ -144,7 +144,8 @@ fun ArtistsScreen(vm: AppViewModel) {
                 if (rows.isEmpty() && vm.artistBusy) SkeletonCards(count = 8, height = 56)
                 else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
                     if (rows.isEmpty()) item {
-                        EmptyState(
+                        if (vm.firstBuild && !manualOnly) FirstBuild(vm)
+                        else EmptyState(
                             Icons.Outlined.Person,
                             if (manualOnly) "Nichts von Hand festgelegt" else "Keine Künstler",
                             if (manualOnly) "Du hast noch keinen Künstler zugelassen oder gesperrt."

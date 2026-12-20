@@ -103,7 +103,8 @@ fun MatchesScreen(vm: AppViewModel) {
             if (vm.matches.isEmpty() && vm.matchesBusy) SkeletonCards()
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
                 if (vm.matches.isEmpty()) item {
-                    EmptyState(
+                    if (vm.firstBuild) FirstBuild(vm)
+                    else EmptyState(
                         Icons.Outlined.Notifications,
                         if (vm.matchesUpcoming) "Nichts Anstehendes" else "Noch keine Funde",
                         if (vm.matchesUpcoming) "Für diese Auswahl steht nichts an."

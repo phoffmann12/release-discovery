@@ -331,6 +331,19 @@ def _lastfm_toptags(artist):
     return out[:20]  # the tail is weight-0 noise; no need to cache it
 
 
+class _Progress:
+    """Logs "what: i/n" at most every 30 s, so a long Last.fm pass is visible in the log
+    and the companion app without flooding either when everything comes from cache."""
+
+    def __init__(self, what, total):
+        self.what, self.total, self.last = what, total, time.time()
+
+    def step(self, i, failed):
+        if time.time() - self.last >= 30:
+            self.last = time.time()
+            log(f"{self.what}: {i}/{self.total}" + (f", {failed} Last.fm failures" if failed else ""))
+
+
 def _lastfm_retry(fn, artist, attempts=4):
     delay = 1.0
     for i in range(attempts):
@@ -345,7 +358,9 @@ def _lastfm_retry(fn, artist, attempts=4):
 
 def fetch_similar(taste_names):
     cand, failed = {}, 0
-    for artist in taste_names:
+    progress = _Progress("similar artists", len(taste_names))
+    for i, artist in enumerate(taste_names, 1):
+        progress.step(i, failed)
         try:
             pairs = _lastfm_retry(_lastfm_similar, artist)
         except Exception:
@@ -442,7 +457,9 @@ def genre_gate(con, names, what, overrides=None):
     (ADR-0011) beats the tags either way; with GENRE_FILTER off only overrides apply."""
     overrides = overrides or {}
     out, failed = {}, 0
-    for name in names:
+    progress = _Progress(f"genre gate ({what})", len(names))
+    for i, name in enumerate(names, 1):
+        progress.step(i, failed)
         mode = (overrides.get(artist_key(name)) or {}).get("mode")
         if mode == "block":
             out[name] = "drop"
