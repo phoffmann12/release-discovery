@@ -1,0 +1,197 @@
+package io.github.phoffmann12.releasediscovery
+
+import android.app.Application
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = app.getSharedPreferences("connection", Context.MODE_PRIVATE)
+
+    var serverUrl by mutableStateOf(prefs.getString("url", "") ?: ""); private set
+    var token by mutableStateOf(prefs.getString("token", "") ?: ""); private set
+    val configured get() = serverUrl.isNotBlank() && token.isNotBlank()
+
+    /** One-shot text for the snackbar. */
+    var message by mutableStateOf<String?>(null)
+
+    private fun describe(e: Exception): String = when {
+        e is ApiException && e.status == 401 -> "Der Server lehnt das Token ab."
+        e is ApiException -> e.message ?: "Fehler ${e.status}"
+        e is IOException -> "Server nicht erreichbar (${e.message ?: e.javaClass.simpleName})"
+        else -> e.message ?: e.javaClass.simpleName
+    }
+
+    private fun <T> call(
+        api: Api = Api(serverUrl, token),
+        busy: (Boolean) -> Unit = {},
+        failed: () -> Unit = {},
+        block: (Api) -> T,
+        done: (T) -> Unit,
+    ) {
+        viewModelScope.launch {
+            busy(true)
+            try {
+                done(withContext(Dispatchers.IO) { block(api) })
+            } catch (e: Exception) {
+                message = describe(e)
+                failed()
+            } finally {
+                busy(false)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ connection
+    var connecting by mutableStateOf(false); private set
+
+    /** Saves the connection only once the service has answered with it. */
+    fun connect(url: String, newToken: String) {
+        call(api = Api(url, newToken), busy = { connecting = it }, block = { it.status() }) {
+            prefs.edit().putString("url", url.trim()).putString("token", newToken.trim()).apply()
+            serverUrl = url.trim()
+            token = newToken.trim()
+            status = it
+        }
+    }
+
+    fun disconnect() {
+        prefs.edit().clear().apply()
+        serverUrl = ""; token = ""
+        matches = emptyList(); artists = emptyList(); settings = null; draft = null; status = null
+    }
+
+    // ------------------------------------------------------------------ matches
+    var matches by mutableStateOf(emptyList<MatchItem>()); private set
+    var matchesBusy by mutableStateOf(false); private set
+    var matchesEnd by mutableStateOf(false); private set
+    var matchesKind by mutableStateOf(""); private set
+    var matchesType by mutableStateOf(""); private set
+    var matchesUpcoming by mutableStateOf(false); private set
+    private var matchesRequest = 0
+
+    fun setMatchesFilter(kind: String = matchesKind, match: String = matchesType, upcoming: Boolean = matchesUpcoming) {
+        matchesKind = kind; matchesType = match; matchesUpcoming = upcoming
+        loadMatches()
+    }
+
+    fun loadMatches(more: Boolean = false) {
+        if (more && (matchesBusy || matchesEnd)) return
+        val offset = if (more) matches.size else 0
+        val request = ++matchesRequest
+        call(busy = { matchesBusy = it }, block = { it.matches(matchesKind, matchesType, matchesUpcoming, offset) }) {
+            if (request != matchesRequest) return@call   // a newer filter has taken over
+            matches = if (more) matches + it else it
+            matchesEnd = it.size < 50
+        }
+    }
+
+    // --------------------------------------------------------------- artists
+    var artists by mutableStateOf(emptyList<Artist>()); private set
+    var artistTotal by mutableStateOf(0); private set
+    var artistBusy by mutableStateOf(false); private set
+    var artistRole by mutableStateOf(""); private set
+    var artistVerdict by mutableStateOf(""); private set
+    var artistQuery by mutableStateOf(""); private set
+    var overrides by mutableStateOf(emptyList<Override>()); private set
+    private var artistRequest = 0
+
+    fun setArtistFilter(role: String = artistRole, verdict: String = artistVerdict, query: String = artistQuery) {
+        artistRole = role; artistVerdict = verdict; artistQuery = query
+        loadArtists()
+    }
+
+    fun loadArtists(more: Boolean = false) {
+        if (more && (artistBusy || artists.size >= artistTotal)) return
+        val offset = if (more) artists.size else 0
+        val request = ++artistRequest
+        call(busy = { artistBusy = it },
+            block = { it.artists(artistRole, artistVerdict, artistQuery.trim(), offset) to it.overrides() }) { (page, ov) ->
+            if (request != artistRequest) return@call
+            artists = if (more) artists + page.artists else page.artists
+            artistTotal = page.total
+            overrides = ov
+        }
+    }
+
+    fun setOverride(name: String, mode: String?) {
+        call(block = { it.setOverride(name, mode) }) { ov ->
+            overrides = ov
+            artists = artists.map { if (it.name.equals(name, ignoreCase = true)) it.copy(override = mode) else it }
+            message = when (mode) {
+                "block" -> "$name ist gesperrt."
+                "allow" -> "$name wird zugelassen – der Geschmack wird jetzt neu aufgebaut."
+                else -> "$name läuft wieder automatisch – der Geschmack wird jetzt neu aufgebaut."
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- settings
+    var settings by mutableStateOf<SettingsState?>(null); private set
+    var draft by mutableStateOf<SettingsValues?>(null)
+    var settingsBusy by mutableStateOf(false); private set
+    val settingsDirty get() = draft != null && draft != settings?.values
+
+    private fun adopt(state: SettingsState) { settings = state; draft = state.values }
+
+    fun loadSettings() {
+        if (settingsDirty) return   // don't wipe unsaved edits when the tab is reopened
+        call(busy = { settingsBusy = it }, block = { it.settings() }, done = ::adopt)
+    }
+
+    fun discardSettings() { draft = settings?.values }
+
+    fun saveSettings() {
+        val saved = settings?.values ?: return
+        val changes = draft?.diff(saved) ?: return
+        call(busy = { settingsBusy = it }, block = { it.saveSettings(changes) }) {
+            adopt(it)
+            message = "Gespeichert – der Service scannt jetzt mit den neuen Einstellungen."
+        }
+    }
+
+    fun resetSettings() {
+        val keys = settings?.overridden ?: return
+        call(busy = { settingsBusy = it }, block = { it.resetSettings(keys) }) {
+            adopt(it)
+            message = "Zurück auf die Standardwerte des Containers."
+        }
+    }
+
+    // ---------------------------------------------------------------- status
+    var status by mutableStateOf<Status?>(null); private set
+    var logLines by mutableStateOf(emptyList<String>()); private set
+    var statusBusy by mutableStateOf(false); private set
+    private var statusFailed = false
+
+    /** [quiet]: the periodic poll — report a failure once, not every five seconds. */
+    fun loadStatus(quiet: Boolean = false) {
+        viewModelScope.launch {
+            if (!quiet) statusBusy = true
+            try {
+                val api = Api(serverUrl, token)
+                val (s, l) = withContext(Dispatchers.IO) { api.status() to api.log() }
+                status = s; logLines = l; statusFailed = false
+            } catch (e: Exception) {
+                if (!quiet || !statusFailed) message = describe(e)
+                statusFailed = true
+            } finally {
+                statusBusy = false
+            }
+        }
+    }
+
+    fun scan(refreshTaste: Boolean) {
+        call(block = { it.scan(refreshTaste); it.status() }) {
+            status = it
+            message = if (refreshTaste) "Geschmack wird neu aufgebaut – das dauert einige Minuten." else "Scan angestoßen."
+        }
+    }
+}

@@ -43,6 +43,16 @@ code, ADRs, and notifications. Don't drift to synonyms.
   `RELEASES_ENABLED=false`) and the **concert feed** (Eventim, off by default, on
   with `CONCERT_CITIES`). Both match against the same Taste and Similar sets, so
   the taste refresh runs whenever either feed is on (ADR-0009).
+- **Override** — a manual per-artist decision that beats the Genre gate (ADR-0011):
+  **allow** (always passes, and is followed even if Spotify doesn't know the artist)
+  or **block** (never matches anything).
+- **Setting** — a configuration value the companion app may change at runtime; the
+  env var is its default, a saved Setting overrides it (ADR-0011).
+- **Match list** — every matched Release and Concert the service has recorded, with
+  whether a Notification went out. What the companion app shows; not a Feed.
+- **Companion app** — the Android app in `android/`: shows the Match list and the
+  Genre gate's verdict per artist, edits Settings and Overrides. All logic stays in
+  the notifier.
 - **Seen set** — Releases and Concerts already notified, so we never notify the
   same one twice. A Concert's identity is the show (date + city + headliner), not
   the ticket product, since Eventim lists one show under several product ids.

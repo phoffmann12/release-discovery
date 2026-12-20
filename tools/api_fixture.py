@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Serve the companion API with canned data — no Spotify, Last.fm, Metal Archives or Eventim.
+
+For developing the Android app and for its ApiTest:
+
+    python tools/api_fixture.py [port]        # token: sekrit
+    RD_TEST_URL=http://127.0.0.1:8787 gradle test      (in android/)
+
+The data goes through the real pipeline (genre gate, matching, match list), only the four
+network sources are stubbed, so the API answers exactly as the service would.
+"""
+import os, sys, tempfile, time
+
+os.environ.update(STATE_DB=os.path.join(tempfile.mkdtemp(), "state.db"), LASTFM_API_KEY="fixture-key",
+                  NTFY_TOPIC="fixture", CONCERT_CITIES="Köln", API_TOKEN="sekrit")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import main as m, api
+
+TAGS = {
+    "Metallica": [("thrash metal", 100), ("metal", 90), ("heavy metal", 70)],
+    "Ghost": [("heavy metal", 100), ("doom metal", 60), ("rock", 55)],
+    "Taylor Swift": [("pop", 100), ("country", 60), ("pop rock", 40)],
+    "Dua Lipa": [("pop", 100), ("dance", 70)],
+    "Obscure Kvlt": [],
+    "Slayer": [("thrash metal", 100), ("metal", 80)], "Megadeth": [("thrash metal", 100), ("heavy metal", 75)],
+    "Tribulation": [("gothic metal", 100), ("death metal", 70)], "Lady Gaga": [("pop", 100), ("dance", 80)],
+    "Nameless": [],
+}
+SIMILAR = {"Metallica": [("Megadeth", 0.95), ("Slayer", 0.9), ("Nameless", 0.9)],
+           "Ghost": [("Tribulation", 0.8), ("Lady Gaga", 0.7)]}
+m._lastfm_toptags = lambda a: TAGS.get(a, [])
+m._lastfm_similar = lambda a: SIMILAR.get(a, [])
+m.fetch_taste = lambda sp: ["Metallica", "Ghost", "Taylor Swift", "Dua Lipa", "Obscure Kvlt"]
+m._spotify = lambda: None
+m.notify = lambda *a, **k: True
+real_sleep, m.time.sleep = time.sleep, lambda s: None
+
+
+def show(i, date, venue, *acts):
+    return {"id": f"eventim:{i}", "acts": list(acts), "title": acts[0], "city": "Köln", "venue": venue,
+            "date": date, "url": "https://www.eventim.de/"}
+
+
+def release(i, band, album, kind, genre, date):
+    return {"band": band, "bands": [band], "album": album, "type": kind, "genre": genre, "date": date,
+            "url": f"https://www.metal-archives.com/albums/x/y/{i}"}
+
+
+shows = [show(1, "2099-01-01", "RheinEnergieSTADION", "Metallica")]
+releases = [release(1, "Metallica", "Reload II", "Full-length", "Thrash Metal", "January 5th, 2099")]
+m.scan_concerts = lambda: shows
+m.scan_releases = lambda: releases
+con = m.db()
+m.cycle(con)   # first cycle seeds silently; what follows counts as new and "notified"
+shows += [show(2, "2099-02-10", "Palladium", "Slayer"),
+          show(3, "2099-03-05", "Lanxess Arena", "Ghost", "Tribulation"),
+          show(4, "2099-04-20", "Live Music Hall", "Megadeth"),
+          show(5, "2099-05-01", "Lanxess Arena", "Taylor Swift"), show(6, "2099-05-02", "Carlswerk", "Nameless")]
+releases += [release(2, "Ghost", "Skeletá Live", "Live album", "Heavy/Doom Metal", "February 14th, 2099"),
+             release(3, "Tribulation", "Hamartia II", "EP", "Gothic Metal", "March 1st, 2099"),
+             release(4, "Obscure Kvlt", "Demo MMXCIX", "Demo", "Raw Black Metal", "January 20th, 2099")]
+m.cycle(con)
+
+if __name__ == "__main__":
+    srv = api.start(m, port=int(sys.argv[1]) if len(sys.argv) > 1 else 8787)
+    print(f"fixture API on http://0.0.0.0:{srv.server_address[1]}  token: sekrit", flush=True)
+    while True:
+        real_sleep(3600)

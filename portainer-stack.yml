@@ -30,6 +30,10 @@ services:
       # to a comma-separated list of cities to enable. Empty = feature off.
       CONCERT_CITIES: ${CONCERT_CITIES:-}
       CONCERT_LOOKAHEAD_DAYS: ${CONCERT_LOOKAHEAD_DAYS:-180}
+      # Companion app API (ADR-0011): off unless API_TOKEN is set in the stack's env vars.
+      API_TOKEN: ${API_TOKEN:-}
+    ports:
+      - "${API_PORT:-8787}:8787"       # plain HTTP — home network / VPN only
     volumes:
       - metal-data:/data               # named volume — survives stack updates
     restart: unless-stopped

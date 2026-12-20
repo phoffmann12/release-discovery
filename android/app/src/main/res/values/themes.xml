@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.ReleaseDiscovery" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+    <color name="window_background">#121214</color>
+    <color name="ic_launcher_background">#17171A</color>
+</resources>

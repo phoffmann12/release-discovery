@@ -1,0 +1,190 @@
+package io.github.phoffmann12.releasediscovery
+
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+/** A non-2xx answer from the service; [message] is its own error text. */
+class ApiException(val status: Int, message: String) : Exception(message)
+
+data class MatchItem(
+    val id: String, val kind: String, val match: String, val title: String, val date: String,
+    val url: String, val notified: Boolean, val seen: String,
+    /** Bands of a release or acts of a concert — the names an override would apply to. */
+    val artists: List<String>,
+    val type: String, val genre: String, val city: String, val venue: String,
+    val sources: List<String>,
+) {
+    val isConcert get() = kind == "concert"
+    val isDiscovery get() = match == "discovery"
+}
+
+data class Status(
+    val running: Boolean, val nextScan: String, val lastCycle: String, val tasteRefreshed: String,
+    val lastError: String, val concertLastError: String, val spotifyReauthNeeded: Boolean,
+    val lastLog: String, val releasesEnabled: Boolean, val concertCities: List<String>,
+    val genreFilter: Boolean, val counts: Map<String, Int>,
+)
+
+data class Artist(
+    val name: String, val role: String, val verdict: String, val sources: List<String>,
+    val tags: List<String>, val override: String?,
+)
+
+data class ArtistPage(val total: Int, val artists: List<Artist>)
+
+data class Override(val name: String, val mode: String)
+
+data class SettingsValues(
+    val releasesEnabled: Boolean, val leadDays: Int,
+    val concertCities: List<String>, val concertLookahead: Int,
+    val genreFilter: Boolean, val genreAllow: List<String>, val genreBlock: List<String>,
+    val genreLookalike: List<String>, val genreMinWeight: Int,
+    val scoreMin: Double, val consensus: Int, val consensusScoreMin: Double,
+) {
+    private fun asMap(): Map<String, Any> = mapOf(
+        "releases_enabled" to releasesEnabled, "lead_days" to leadDays,
+        "concert_cities" to concertCities, "concert_lookahead" to concertLookahead,
+        "genre_filter" to genreFilter, "genre_allow" to genreAllow, "genre_block" to genreBlock,
+        "genre_lookalike" to genreLookalike, "genre_min_weight" to genreMinWeight,
+        "score_min" to scoreMin, "consensus" to consensus, "consensus_score_min" to consensusScoreMin,
+    )
+
+    /** Only what differs from [saved] — the service keeps env defaults for everything else. */
+    fun diff(saved: SettingsValues): JSONObject {
+        val old = saved.asMap()
+        val out = JSONObject()
+        for ((k, v) in asMap()) if (v != old[k]) out.put(k, if (v is List<*>) JSONArray(v) else v)
+        return out
+    }
+
+    companion object {
+        fun from(o: JSONObject) = SettingsValues(
+            o.getBoolean("releases_enabled"), o.getInt("lead_days"),
+            o.getJSONArray("concert_cities").strings(), o.getInt("concert_lookahead"),
+            o.getBoolean("genre_filter"), o.getJSONArray("genre_allow").strings(),
+            o.getJSONArray("genre_block").strings(), o.getJSONArray("genre_lookalike").strings(),
+            o.getInt("genre_min_weight"), o.getDouble("score_min"), o.getInt("consensus"),
+            o.getDouble("consensus_score_min"),
+        )
+    }
+}
+
+data class SettingsState(val values: SettingsValues, val defaults: SettingsValues, val overridden: Set<String>)
+
+private fun JSONArray?.strings(): List<String> =
+    if (this == null) emptyList() else (0 until length()).map { getString(it) }
+
+private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key)
+
+/** Blocking client for the service's companion API. Call it off the main thread. */
+class Api(baseUrl: String, private val token: String) {
+    private val base = baseUrl.trim().trimEnd('/').let {
+        if (it.startsWith("http://") || it.startsWith("https://")) it else "http://$it"
+    }
+
+    private fun request(method: String, path: String, body: JSONObject? = null): JSONObject {
+        val conn = URL(base + path).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = 8_000
+            conn.readTimeout = 20_000
+            conn.setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            val json = try { JSONObject(text) } catch (e: JSONException) { JSONObject() }
+            if (status !in 200..299) throw ApiException(status, json.optString("error", "HTTP $status"))
+            return json
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun query(vararg pairs: Pair<String, Any?>): String =
+        pairs.filter { it.second != null && it.second.toString().isNotEmpty() }
+            .joinToString("&") { "${it.first}=${URLEncoder.encode(it.second.toString(), "UTF-8")}" }
+            .let { if (it.isEmpty()) "" else "?$it" }
+
+    fun status(): Status {
+        val o = request("GET", "/api/status")
+        val c = o.getJSONObject("counts")
+        return Status(
+            o.getBoolean("running"), o.str("next_scan"), o.str("last_cycle"), o.str("taste_refreshed"),
+            o.str("last_error"), o.str("concert_last_error"), o.optBoolean("spotify_reauth_needed"),
+            o.str("last_log"), o.getBoolean("releases_enabled"), o.getJSONArray("concert_cities").strings(),
+            o.getBoolean("genre_filter"), c.keys().asSequence().associateWith { c.getInt(it) },
+        )
+    }
+
+    /** [upcoming]: dated items from today on, soonest first — instead of newest-seen first. */
+    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50): List<MatchItem> {
+        val items = request("GET", "/api/matches" + query(
+            "kind" to kind, "match" to match, "order" to if (upcoming) "date" else "seen",
+            "offset" to offset, "limit" to limit)).getJSONArray("items")
+        return (0 until items.length()).map { i ->
+            val o = items.getJSONObject(i)
+            MatchItem(
+                o.getString("id"), o.getString("kind"), o.getString("match"), o.getString("title"),
+                o.str("date"), o.str("url"), o.optBoolean("notified"), o.str("seen"),
+                (o.optJSONArray("bands") ?: o.optJSONArray("acts")).strings(),
+                o.str("type"), o.str("genre"), o.str("city"), o.str("venue"),
+                o.optJSONArray("sources").strings(),
+            )
+        }
+    }
+
+    private fun settingsState(o: JSONObject) = SettingsState(
+        SettingsValues.from(o.getJSONObject("values")), SettingsValues.from(o.getJSONObject("defaults")),
+        o.getJSONArray("overridden").strings().toSet(),
+    )
+
+    fun settings(): SettingsState = settingsState(request("GET", "/api/settings"))
+
+    fun saveSettings(changes: JSONObject): SettingsState = settingsState(request("PUT", "/api/settings", changes))
+
+    /** Back to the env defaults of the container for every key the app has overridden. */
+    fun resetSettings(keys: Set<String>): SettingsState =
+        saveSettings(JSONObject().apply { keys.forEach { put(it, JSONObject.NULL) } })
+
+    fun artists(role: String, verdict: String, q: String, offset: Int, limit: Int = 100): ArtistPage {
+        val o = request("GET", "/api/artists" + query(
+            "role" to role, "verdict" to verdict, "q" to q, "offset" to offset, "limit" to limit))
+        val list = o.getJSONArray("artists")
+        return ArtistPage(o.getInt("total"), (0 until list.length()).map { i ->
+            val a = list.getJSONObject(i)
+            Artist(
+                a.getString("name"), a.getString("role"), a.getString("verdict"),
+                a.optJSONArray("sources").strings(), a.optJSONArray("tags").strings(),
+                a.str("override").ifEmpty { null },
+            )
+        })
+    }
+
+    private fun overrideList(o: JSONObject): List<Override> {
+        val list = o.getJSONArray("overrides")
+        return (0 until list.length()).map { i ->
+            list.getJSONObject(i).let { Override(it.getString("name"), it.getString("mode")) }
+        }
+    }
+
+    fun overrides(): List<Override> = overrideList(request("GET", "/api/overrides"))
+
+    /** [mode]: "allow", "block", or null to go back to the automatic verdict. */
+    fun setOverride(name: String, mode: String?): List<Override> = overrideList(
+        request("PUT", "/api/override", JSONObject().put("name", name).put("mode", mode ?: JSONObject.NULL)))
+
+    fun scan(refreshTaste: Boolean) {
+        request("POST", "/api/scan", JSONObject().put("refresh", refreshTaste))
+    }
+
+    fun log(): List<String> = request("GET", "/api/log").getJSONArray("lines").strings()
+}

@@ -1,0 +1,79 @@
+package io.github.phoffmann12.releasediscovery
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+/**
+ * Runs the real client against a real service instance (tools/api_fixture.py seeds it).
+ * Skipped unless RD_TEST_URL is set:  RD_TEST_URL=http://127.0.0.1:8787 gradle test
+ */
+class ApiTest {
+    private val url = System.getenv("RD_TEST_URL") ?: ""
+    private val api get() = Api(url, "sekrit")
+
+    @Test fun wrongTokenIsRejected() {
+        assumeTrue(url.isNotEmpty())
+        try {
+            Api(url, "wrong").status(); throw AssertionError("accepted a wrong token")
+        } catch (e: ApiException) {
+            assertEquals(401, e.status)
+        }
+    }
+
+    @Test fun statusAndMatches() {
+        assumeTrue(url.isNotEmpty())
+        val s = api.status()
+        assertEquals(listOf("Köln"), s.concertCities)
+        assertEquals(3, s.counts["taste"])
+        assertEquals(4, s.counts["similar"])
+        assertEquals(2, s.counts["untagged"])
+        assertEquals(3, s.counts["dropped"])
+        val matches = api.matches("concert", "", upcoming = false, offset = 0)
+        val slayer = matches.single { it.artists == listOf("Slayer") }
+        assertTrue(slayer.isConcert && slayer.isDiscovery && slayer.notified)
+        assertEquals(listOf("Metallica"), slayer.sources)
+        assertEquals("Köln", slayer.city)
+        assertEquals("2099-02-10", slayer.date)
+        assertEquals(listOf("Ghost", "Tribulation"), matches.single { it.venue == "Lanxess Arena" }.artists)
+        val upcoming = api.matches("", "known", upcoming = true, offset = 0)
+        assertEquals(listOf("2099-01-01", "2099-01-05", "2099-01-20", "2099-02-14", "2099-03-05"), upcoming.map { it.date })
+        val demo = api.matches("release", "", upcoming = false, offset = 0).single { it.type == "Demo" }
+        assertEquals("Raw Black Metal", demo.genre)
+        assertTrue(!demo.isConcert && !demo.isDiscovery)
+        assertTrue(api.log().any { "genre gate" in it })
+    }
+
+    @Test fun artistsAndOverrides() {
+        assumeTrue(url.isNotEmpty())
+        val dropped = api.artists("", "drop", "swift", 0)
+        assertEquals(3, api.artists("", "drop", "", 0).total)
+        assertEquals(1, dropped.total)
+        assertEquals("Taylor Swift", dropped.artists[0].name)
+        assertEquals(listOf("pop", "country", "pop rock"), dropped.artists[0].tags)
+        assertEquals(null, dropped.artists[0].override)
+        assertEquals(listOf(Override("Taylor Swift", "block")), api.setOverride("Taylor Swift", "block"))
+        assertEquals("block", api.artists("", "", "taylor", 0).artists.single().override)
+        assertEquals(emptyList<Override>(), api.setOverride("Taylor Swift", null))
+    }
+
+    @Test fun settingsRoundTrip() {
+        assumeTrue(url.isNotEmpty())
+        val before = api.settings()
+        val edited = before.values.copy(genreMinWeight = 45, concertCities = listOf("Köln", "Essen"), scoreMin = 0.7)
+        val changes = edited.diff(before.values)
+        assertEquals(setOf("genre_min_weight", "concert_cities", "score_min"), changes.keys().asSequence().toSet())
+        val after = api.saveSettings(changes)
+        assertEquals(edited, after.values)
+        assertEquals(setOf("genre_min_weight", "concert_cities", "score_min"), after.overridden)
+        assertEquals(before.defaults, after.defaults)
+        try {
+            api.saveSettings(JSONObject().put("genre_min_weight", 500)); throw AssertionError("accepted 500")
+        } catch (e: ApiException) {
+            assertEquals(400, e.status)
+        }
+        assertEquals(before.defaults, api.resetSettings(after.overridden).values)
+    }
+}

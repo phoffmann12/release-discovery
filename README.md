@@ -139,6 +139,36 @@ python main.py genre "Electric Callboy" "Taylor Swift"   # tags + PASS/DROP, nee
   (see `.env.example`); a change takes effect on the next cycle. `GENRE_FILTER=false`
   switches the gate off.
 
+## Companion app (optional)
+
+An Android app (`android/`) shows everything the service matched, shows why an artist
+passed or failed the genre gate, and lets you steer it: allow or block single bands,
+follow a band that isn't in your Spotify, edit the genre keywords, concert cities and
+discovery thresholds. Design: ADR-0011.
+
+**Service side.** Set **`API_TOKEN`** to a long random string (`openssl rand -hex 24`)
+and publish port 8787 — both are already wired in `portainer-stack.yml`. Without a
+token the API stays off. It speaks plain HTTP: keep it on your home network or a VPN,
+don't forward the port from your router.
+
+**App side.** Build the APK and install it:
+
+```bash
+cd android
+nix-shell --run 'gradle assembleDebug'     # NixOS; elsewhere: Android SDK 35 + JDK 17 + Gradle 8
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+On first start enter `http://<host>:8787` and the token. What you save in the app
+overrides the env vars of the container; "reset" in the app goes back to them.
+
+Develop against canned data instead of the real service:
+
+```bash
+python tools/api_fixture.py                                   # serves on :8787, token "sekrit"
+cd android && RD_TEST_URL=http://127.0.0.1:8787 nix-shell --run 'gradle testDebugUnitTest'
+```
+
 ## Notes
 
 - **Spotify re-auth ~every 6 months.** Spotify expires refresh tokens; when that

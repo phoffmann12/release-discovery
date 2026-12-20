@@ -8,13 +8,14 @@ taste/similar sets also drive an opt-in concert scan of Eventim (ADR-0008). Eith
 feed can be switched off on its own: RELEASES_ENABLED / CONCERT_CITIES (ADR-0009).
 
 Commands:
-  python main.py run       # loop forever (default; container entrypoint)
+  python main.py run       # loop forever (default; container entrypoint); serves the
+                           # companion-app API too when API_TOKEN is set (ADR-0011)
   python main.py once      # one scan cycle, then exit
   python main.py auth      # one-time interactive Spotify login
   python main.py selftest  # run the built-in asserts
   python main.py genre "Band" ["Band 2" ...]   # show Last.fm tags + genre-gate verdict
 """
-import os, sys, re, json, html, time, sqlite3, unicodedata, datetime
+import os, sys, re, json, html, time, sqlite3, threading, unicodedata, datetime, collections
 import requests
 from curl_cffi import requests as cffi_requests
 import spotipy
@@ -33,7 +34,7 @@ def _env_bool(v):
 # allow -> counts for the artist, block -> counts against, anything else -> neutral.
 GENRE_ALLOW = ("rock,metal,punk,grunge,post-hardcore,melodic hardcore,deathcore,grindcore,"
                "doom,sludge,stoner,thrash,djent,screamo,crust,nwobhm,visual kei,"
-               "neue deutsche h")
+               "neue deutsche härte,neue deutsche harte")
 # Tags that merely CONTAIN an allow keyword but are a different genre. Bare "hardcore" is
 # deliberately not an allow keyword at all: on Last.fm it is as much gabber as it is punk.
 GENRE_LOOKALIKE = "cyberpunk,steampunk,daft punk,rocksteady,lovers rock,punk rap"
@@ -45,6 +46,52 @@ GENRE_BLOCK = ("pop,hip-hop,hip hop,hiphop,rap,rnb,r&b,soul,funk,electro,dance,h
 def _env_list(v):
     return [x.strip().lower() for x in v.split(",") if x.strip()]
 
+
+# ADR-0011: the settings the companion app may change at runtime. Env vars give the
+# defaults; a value saved through the API is stored in the state DB and overrides it.
+# kind: bool | int/float (with bounds) | words (lowercase keyword list) | names (list, case kept)
+SETTINGS = {
+    "releases_enabled": ("bool",),
+    "lead_days": ("int", 0, 60),
+    "concert_cities": ("names",),
+    "concert_lookahead": ("int", 1, 730),
+    "genre_filter": ("bool",),
+    "genre_allow": ("words",),
+    "genre_block": ("words",),
+    "genre_lookalike": ("words",),
+    "genre_min_weight": ("int", 0, 100),
+    "score_min": ("float", 0, 1),
+    "consensus": ("int", 1, 50),
+    "consensus_score_min": ("float", 0, 1),
+}
+
+
+def coerce_setting(key, value):
+    """Validate one setting from the API; raises ValueError with a message fit to show."""
+    spec = SETTINGS.get(key)
+    if not spec:
+        raise ValueError(f"unknown setting: {key}")
+    kind = spec[0]
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{key}: expected true or false")
+        return value
+    if kind in ("words", "names"):
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            raise ValueError(f"{key}: expected a list of strings")
+        out = [x.strip().lower() if kind == "words" else x.strip() for x in value]
+        out = list(dict.fromkeys(x for x in out if x))
+        if key == "genre_allow" and not out:
+            raise ValueError("genre_allow must not be empty — switch genre_filter off instead")
+        return out
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{key}: expected a number")
+    if kind == "int" and value != int(value):
+        raise ValueError(f"{key}: expected a whole number")
+    v = int(value) if kind == "int" else float(value)
+    if not spec[1] <= v <= spec[2]:
+        raise ValueError(f"{key}: must be between {spec[1]} and {spec[2]}")
+    return v
 
 class Cfg:
     def __init__(self):
@@ -77,9 +124,6 @@ class Cfg:
         self.genre_block = _env_list(e("GENRE_BLOCK", "") or GENRE_BLOCK)
         self.genre_min_weight = int(e("GENRE_MIN_WEIGHT", "") or 30)
         self.genre_tags_ttl_days = float(e("GENRE_TAGS_TTL_DAYS", "") or 30)
-        # Changing any gate setting must invalidate the cached taste/similar sets.
-        self.genre_sig = json.dumps([self.genre_allow, self.genre_lookalike, self.genre_block,
-                                     self.genre_min_weight]) if self.genre_filter else "off"
         # ADR-0009: releases are on by default; set false to run concerts-only. The taste
         # refresh still runs either way — concert matching needs the same taste/similar sets.
         self.releases_enabled = _env_bool(e("RELEASES_ENABLED", "true"))
@@ -93,6 +137,29 @@ class Cfg:
         self.eventim_category = e("EVENTIM_CATEGORY", "Konzerte")
         self.user_agent = e("USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        # ADR-0011: companion-app API. Off unless a token is set — it can change settings,
+        # so it never runs unauthenticated.
+        self.api_token = e("API_TOKEN", "")
+        self.api_port = int(e("API_PORT", "") or 8787)
+        self._defaults = {k: getattr(self, k) for k in SETTINGS}
+
+    def apply(self, stored):
+        """Effective config = env defaults + whatever the app saved. A stored value that
+        no longer validates falls back to its default rather than breaking the cycle."""
+        for k, v in self._defaults.items():
+            setattr(self, k, list(v) if isinstance(v, list) else v)
+        for k, v in (stored or {}).items():
+            try:
+                setattr(self, k, coerce_setting(k, v))
+            except ValueError:
+                pass
+
+    @property
+    def taste_sig(self):
+        # Everything the cached taste/similar sets depend on; a change forces a refresh.
+        return json.dumps([self.genre_filter, self.genre_allow, self.genre_lookalike,
+                           self.genre_block, self.genre_min_weight, self.score_min,
+                           self.consensus, self.consensus_score_min])
 
 
 CFG = Cfg()
@@ -112,8 +179,13 @@ def _redact(s):
     return s.replace(CFG.lastfm_key, "***") if CFG.lastfm_key else s
 
 
+LOG = collections.deque(maxlen=300)  # tail for /api/log — the app's window into the container
+
+
 def log(msg):
-    print(f"[{now_iso()}] {_redact(msg)}", flush=True)
+    line = f"[{now_iso()}] {_redact(msg)}"
+    LOG.append(line)
+    print(line, flush=True)
 
 
 def now_iso():
@@ -342,11 +414,17 @@ def genre_verdict(tags):
     return allow >= CFG.genre_min_weight and allow >= block
 
 
+def artist_key(name):
+    """Row key for per-artist tables. normalize() is "" for non-Latin names, so fall back
+    to the lowercased name there instead of collapsing them all onto one row."""
+    return normalize(name) or (name or "").strip().lower()
+
+
 def artist_tags(con, name):
     """Last.fm top tags for one artist, cached in the state DB (tags barely move, and a
     2.4k-artist taste set is 10+ minutes of throttled calls). Raises on a Last.fm failure
     — failures are never cached."""
-    key = normalize(name) or name.strip().lower()
+    key = artist_key(name)
     row = con.execute("SELECT tags, ts FROM tags WHERE nn=?", (key,)).fetchone()
     if row and _age_hours(row[1]) < CFG.genre_tags_ttl_days * 24:
         return [tuple(t) for t in json.loads(row[0])]
@@ -357,27 +435,29 @@ def artist_tags(con, name):
     return tags
 
 
-def genre_gate(con, names, what):
-    """{name: True | None} for the artists that pass. None = untagged: kept for the
-    release feed only, where a Metal Archives hit is itself the genre proof; the concert
-    feed has no such proof and drops them (see cycle)."""
-    out, dropped, failed = {}, 0, 0
-    for i, name in enumerate(names):
-        try:
-            verdict = genre_verdict(artist_tags(con, name))
-        except Exception:
-            failed += 1      # treated as untagged this round, retried on the next refresh
-            verdict = None
-        if verdict is False:
-            dropped += 1
+def genre_gate(con, names, what, overrides=None):
+    """{name: "pass" | "untagged" | "drop"} for every name. "untagged" artists are kept
+    for the release feed only, where a Metal Archives hit is itself the genre proof; the
+    concert feed has no such proof and drops them (see cycle). A manual override
+    (ADR-0011) beats the tags either way; with GENRE_FILTER off only overrides apply."""
+    overrides = overrides or {}
+    out, failed = {}, 0
+    for name in names:
+        mode = (overrides.get(artist_key(name)) or {}).get("mode")
+        if mode == "block":
+            out[name] = "drop"
+        elif mode == "allow" or not CFG.genre_filter:
+            out[name] = "pass"
         else:
-            out[name] = verdict
-        if i % 200 == 199:
-            con.commit()     # keep the tag cache if a long first run gets interrupted
-    con.commit()
-    untagged = sum(1 for v in out.values() if v is None)
-    log(f"genre gate ({what}): {len(names)} artists -> {len(out) - untagged} rock/metal, "
-        f"{untagged} untagged (releases only), {dropped} dropped"
+            try:
+                verdict = genre_verdict(artist_tags(con, name))
+            except Exception:
+                failed += 1      # treated as untagged this round, retried on the next refresh
+                verdict = None
+            out[name] = {True: "pass", False: "drop", None: "untagged"}[verdict]
+    n = {v: sum(1 for x in out.values() if x == v) for v in ("pass", "untagged", "drop")}
+    log(f"genre gate ({what}): {len(out)} artists -> {n['pass']} rock/metal, "
+        f"{n['untagged']} untagged (releases only), {n['drop']} dropped"
         + (f", {failed} Last.fm failures" if failed else ""))
     return out
 
@@ -597,11 +677,60 @@ def match_concerts(events, taste_norm, similar):
 
 # --------------------------------------------------------------------- state
 def db():
-    con = sqlite3.connect(CFG.db)
+    # Autocommit + WAL: the companion API (ADR-0011) reads and writes this file from its
+    # own threads while a cycle is running, and a cycle can spend minutes inside Last.fm
+    # calls — it must never sit on a write lock for that long. Every statement commits on
+    # its own; the few multi-statement updates open an explicit BEGIN.
+    con = sqlite3.connect(CFG.db, timeout=30, isolation_level=None)
+    con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS tags(nn TEXT PRIMARY KEY, tags TEXT, ts TEXT)")
+    # ADR-0011: what the companion app shows and steers.
+    con.execute("CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, kind TEXT, match TEXT, "
+                "title TEXT, date TEXT, url TEXT, notified INTEGER, data TEXT, ts TEXT)")
+    con.execute("CREATE INDEX IF NOT EXISTS items_ts ON items(ts)")
+    con.execute("CREATE TABLE IF NOT EXISTS overrides(nn TEXT PRIMARY KEY, name TEXT, "
+                "mode TEXT, ts TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS artists(nn TEXT PRIMARY KEY, name TEXT, role TEXT, "
+                "verdict TEXT, sources TEXT)")
     return con
+
+
+def get_overrides(con):
+    """{artist_key: {"name", "mode"}} — mode "allow" (always rock/metal, and followed even
+    if Spotify doesn't know the artist) or "block" (never matches anything)."""
+    return {nn: {"name": name, "mode": mode} for nn, name, mode
+            in con.execute("SELECT nn, name, mode FROM overrides")}
+
+
+_MONTHS = {m: i + 1 for i, m in enumerate(
+    "january february march april may june july august september october november december".split())}
+
+
+def ma_date_iso(text):
+    """Metal Archives prints 'April 14th, 2023'; the feed wants something sortable."""
+    m = re.match(r"\s*([A-Za-z]+)\s+(\d{1,2})\w*,\s*(\d{4})", text or "")
+    month = _MONTHS.get(m.group(1).lower()) if m else None
+    return f"{m.group(3)}-{month:02d}-{int(m.group(2)):02d}" if month else ""
+
+
+def record_item(con, kind, match_kind, x, notified):
+    """Remember a matched Release/Concert so the companion app can list it. First sight
+    wins (`ts` is when we first saw it); `notified` only ever flips to 1."""
+    if kind == "release":
+        iid, title, date = x["url"], f"{x['band']} – {x['album']}", ma_date_iso(x.get("date", ""))
+        data = {k: x.get(k) for k in ("bands", "album", "type", "genre", "date")}
+        url = x["url"]
+    else:
+        iid, title, date, url = x["id"], _concert_title(x), x.get("date", ""), x["url"]
+        data = {k: x.get(k) for k in ("acts", "title", "city", "venue")}
+    data["sources"] = x.get("sources", [])
+    con.execute("INSERT OR IGNORE INTO items(id, kind, match, title, date, url, notified, data, ts) "
+                "VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (iid, kind, match_kind, title, date, url, json.dumps(data), now_iso()))
+    if notified:
+        con.execute("UPDATE items SET notified=1 WHERE id=?", (iid,))
 
 
 def seen_has(con, rid):
@@ -673,35 +802,35 @@ def _nag_reauth(con):
            "then restart. (Spotify refresh tokens expire ~every 6 months.)",
            tags=["warning", "key"])
     kv_set(con, "reauth_nagged", True)
-    con.commit()
 
 
 def refresh_taste_if_stale(con):
     ts = kv_get(con, "taste_ts")
-    # genre_sig: a changed (or newly introduced) genre gate invalidates the cached sets
-    # right away instead of serving unfiltered taste for up to TASTE_TTL_HOURS.
+    # taste_sig: a changed gate or similarity setting invalidates the cached sets right
+    # away instead of serving the old ones for up to TASTE_TTL_HOURS. The API clears
+    # taste_ts for the same effect when an override changes.
     if (ts and _age_hours(ts) < CFG.ttl and kv_get(con, "taste") is not None
-            and kv_get(con, "genre_sig") == CFG.genre_sig):
+            and kv_get(con, "taste_sig") == CFG.taste_sig):
         return kv_get(con, "taste"), kv_get(con, "similar")
+    sig = CFG.taste_sig  # as of now: a setting changed mid-refresh must trigger another one
     cached_taste, cached_similar = kv_get(con, "taste"), kv_get(con, "similar") or {}
     try:
         log("refreshing taste: fetching Spotify library")
-        taste = fetch_taste(_spotify())
-        untagged = []
-        if CFG.genre_filter:
-            log(f"taste: {len(taste)} Spotify artists; genre-gating via Last.fm tags "
-                f"(cached after the first run)")
-            passed = genre_gate(con, taste, "taste")
-            taste = sorted(passed)
-            untagged = [n for n, v in passed.items() if v is None]
+        spotify = fetch_taste(_spotify())
+        overrides = get_overrides(con)
+        # An "allow" override on a band Spotify doesn't know makes it a followed band.
+        have = {artist_key(n) for n in spotify}
+        names = sorted(spotify + [o["name"] for k, o in overrides.items()
+                                  if o["mode"] == "allow" and k not in have])
+        log(f"taste: {len(names)} artists; genre-gating via Last.fm tags (cached after the first run)")
+        taste_v = genre_gate(con, names, "taste", overrides)
+        taste = sorted(n for n, v in taste_v.items() if v != "drop")
         log(f"taste: {len(taste)} artists; querying Last.fm similar "
             f"(~{len(taste) * 0.25:.0f}s of throttling)")
-        similar = high_confidence(fetch_similar(taste), norm_set(taste))
-        if CFG.genre_filter:
-            # Similar artists of a rock band are not all rock; gate them the same way.
-            passed = genre_gate(con, [e["name"] for e in similar.values()], "similar")
-            similar = {nn: e for nn, e in similar.items() if e["name"] in passed}
-            untagged += [n for n, v in passed.items() if v is None]
+        cand = high_confidence(fetch_similar(taste), norm_set(taste))
+        # Similar artists of a rock band are not all rock; gate them the same way.
+        similar_v = genre_gate(con, [e["name"] for e in cand.values()], "similar", overrides)
+        similar = {nn: e for nn, e in cand.items() if similar_v[e["name"]] != "drop"}
     except SpotifyOauthError:
         _nag_reauth(con)
         log("spotify token missing or expired; continuing on cached taste")
@@ -714,13 +843,28 @@ def refresh_taste_if_stale(con):
             return cached_taste, cached_similar
         log(f"taste refresh failed ({type(ex).__name__}: {ex}); no cached taste — aborting cycle")
         raise
-    kv_set(con, "taste", taste)
-    kv_set(con, "similar", similar)
-    kv_set(con, "untagged", sorted(norm_set(untagged)))
-    kv_set(con, "genre_sig", CFG.genre_sig)
-    kv_set(con, "taste_ts", now_iso())
-    kv_set(con, "reauth_nagged", False)
-    con.commit()
+    untagged = [n for n, v in list(taste_v.items()) + list(similar_v.items()) if v == "untagged"]
+    # The artists table is the app's view of the gate: every artist with its verdict,
+    # the dropped ones included (that is where you go to un-drop one). Taste rows first —
+    # a dropped taste artist can come back as a similar candidate under the same key.
+    rows = [(artist_key(n), n, "taste", v, "[]") for n, v in taste_v.items()]
+    rows += [(nn, e["name"], "similar", similar_v[e["name"]], json.dumps(e["sources"]))
+             for nn, e in cand.items()]
+    con.execute("BEGIN")
+    try:
+        kv_set(con, "taste", taste)
+        kv_set(con, "similar", similar)
+        kv_set(con, "untagged", sorted(norm_set(untagged)))
+        kv_set(con, "taste_sig", sig)
+        kv_set(con, "taste_ts", now_iso())
+        kv_set(con, "reauth_nagged", False)
+        con.execute("DELETE FROM artists")
+        con.executemany("INSERT OR IGNORE INTO artists(nn, name, role, verdict, sources) "
+                        "VALUES(?, ?, ?, ?, ?)", rows)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
     log(f"taste refreshed: {len(taste)} artists -> {len(similar)} high-confidence similar")
     return taste, similar
 
@@ -747,12 +891,27 @@ def run_concerts(con, taste_norm, similar):
         if kv_get(con, "concert_last_error") != msg:
             notify("Concert scan error", _redact(msg)[:300], tags=["warning"])
             kv_set(con, "concert_last_error", msg)
-            con.commit()
         return
     kv_set(con, "concert_last_error", "")
     known, disc = match_concerts(events, taste_norm, similar)
     new_known = [e for e in known if not seen_has(con, e["id"])]
     new_disc = [e for e in disc if not seen_has(con, e["id"])]
+    for kind, evs in (("known", known), ("discovery", disc)):
+        for e in evs:
+            record_item(con, "concert", kind, e, False)
+
+    # A city added later (from the app) must not dump its whole lookahead window as "new":
+    # shows in a city we have not seeded yet are marked seen silently, like a first run.
+    cities = sorted(norm_set(CFG.concert_cities))
+    seeded = kv_get(con, "concert_cities_seeded")
+    if kv_get(con, "concerts_initialized") is not None and seeded is not None and set(cities) - set(seeded):
+        fresh = [e for e in new_known + new_disc if normalize(e["city"]) not in seeded]
+        for e in fresh:
+            mark_seen(con, e["id"])
+        new_known = [e for e in new_known if e not in fresh]
+        new_disc = [e for e in new_disc if e not in fresh]
+        log(f"concerts: new cities {sorted(set(cities) - set(seeded))} — seeded {len(fresh)} shows silently")
+    kv_set(con, "concert_cities_seeded", cities)
 
     if kv_get(con, "concerts_initialized") is None:
         # Separate seed gate from the release `initialized` flag: enabling concerts on an
@@ -770,13 +929,14 @@ def run_concerts(con, taste_norm, similar):
         for e in new_known:
             if notify(_concert_title(e), _concert_body(e), url=e["url"], tags=["stadium"]):
                 mark_seen(con, e["id"])
+                record_item(con, "concert", "known", e, True)
         for e in new_disc:
             body = _concert_body(e) + f"\n🔍 similar to {', '.join(e['sources'][:4])}"
             if notify(_concert_title(e), body, url=e["url"], tags=["stadium", "mag"]):
                 mark_seen(con, e["id"])
+                record_item(con, "concert", "discovery", e, True)
         log(f"concerts: {len(events)} shows -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery")
-    con.commit()
 
 
 def run_releases(con, taste, taste_norm, similar):
@@ -787,6 +947,10 @@ def run_releases(con, taste, taste_norm, similar):
 
     new_known = [r for r in known if not seen_has(con, r["url"])]
     new_disc = [r for r in disc if not seen_has(con, r["url"])]
+    if taste:  # same guard as the seed below: nothing to remember before auth works
+        for kind, rels in (("known", known), ("discovery", disc)):
+            for r in rels:
+                record_item(con, "release", kind, r, False)
 
     if kv_get(con, "initialized") is None:
         # review #8: don't seed on an empty taste (e.g. first run with broken auth),
@@ -806,10 +970,12 @@ def run_releases(con, taste, taste_norm, similar):
         for r in new_known:
             if notify(f"{r['band']} – {r['album']}", _meta(r), url=r["url"], tags=["guitar"]):
                 mark_seen(con, r["url"])
+                record_item(con, "release", "known", r, True)
         for r in new_disc:
             body = _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}"
             if notify(f"{r['band']} – {r['album']}", body, url=r["url"], tags=["mag"]):
                 mark_seen(con, r["url"])
+                record_item(con, "release", "discovery", r, True)
         log(f"scan: {len(releases)} releases -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery")
     return True
@@ -817,17 +983,25 @@ def run_releases(con, taste, taste_norm, similar):
 
 def cycle(con):
     log("cycle start")
+    CFG.apply(kv_get(con, "settings"))   # ADR-0011: settings saved from the app
     taste, similar = refresh_taste_if_stale(con)
+    # A "block" override takes effect here, at match time, so it works immediately and
+    # without waiting for (or forcing) a taste refresh.
+    blocked = {k for k, o in get_overrides(con).items() if o["mode"] == "block"}
+    taste = [n for n in taste if artist_key(n) not in blocked]
+    similar = {nn: e for nn, e in similar.items() if nn not in blocked}
     taste_norm = norm_set(taste)
 
     if CFG.releases_enabled:
         if not run_releases(con, taste, taste_norm, similar):
             return
-    else:
+    elif CFG.concert_cities:
         # ADR-0009: concerts-only. Metal Archives is never touched; the `initialized`
         # seed gate stays unset, so flipping releases back on seeds silently once
         # instead of flooding the window.
         log("releases disabled (RELEASES_ENABLED=false) — concerts only")
+    else:
+        log("releases disabled and no concert cities set — nothing to scan")
 
     # ADR-0010: untagged artists passed the gate only on the strength of "a Metal Archives
     # hit proves the genre". Eventim proves nothing, so concerts match tagged artists only.
@@ -836,12 +1010,26 @@ def cycle(con):
                  {nn: e for nn, e in similar.items() if nn not in untagged})
 
     kv_set(con, "last_error", "")
-    con.commit()
+    kv_set(con, "last_cycle_ts", now_iso())
+
+
+# Shared with the companion API (ADR-0011): WAKE cuts the sleep between cycles short
+# ("scan now", or a setting changed); STATE is what /api/status reports.
+WAKE = threading.Event()
+STATE = {"running": False, "next_scan": None}
 
 
 def run_loop():
     con = db()
+    CFG.apply(kv_get(con, "settings"))
+    if CFG.api_token:
+        import api
+        api.start(sys.modules[__name__])
+        log(f"companion API listening on :{CFG.api_port}")
+    else:
+        log("API_TOKEN not set — companion API disabled")
     while True:
+        STATE["running"] = True
         try:
             cycle(con)
         except Exception as ex:
@@ -850,8 +1038,15 @@ def run_loop():
             if kv_get(con, "last_error") != msg:  # don't spam repeats
                 notify("Metal notifier error", msg[:300], tags=["warning"])
                 kv_set(con, "last_error", msg)
-                con.commit()
-        time.sleep(CFG.scan_interval * 3600)
+        finally:
+            STATE["running"] = False
+        wait = CFG.scan_interval * 3600
+        STATE["next_scan"] = (datetime.datetime.now(datetime.timezone.utc)
+                              + datetime.timedelta(seconds=wait)).isoformat()
+        # A wake-up that arrived mid-cycle is still set, so the next cycle starts at once
+        # and picks up whatever changed while this one was running.
+        WAKE.wait(wait)
+        WAKE.clear()
 
 
 def require_env():
@@ -860,7 +1055,8 @@ def require_env():
         "LASTFM_API_KEY": CFG.lastfm_key, "NTFY_TOPIC": CFG.ntfy_topic}.items() if not v]
     if missing:
         sys.exit("Missing required env: " + ", ".join(missing) + " (see .env.example)")
-    if not CFG.releases_enabled and not CFG.concert_cities:
+    # With the API on, both feeds may be off for now — the app can switch one on later.
+    if not CFG.releases_enabled and not CFG.concert_cities and not CFG.api_token:
         sys.exit("RELEASES_ENABLED=false and CONCERT_CITIES is empty — nothing to notify "
                  "about. Set CONCERT_CITIES (see .env.example) or re-enable releases.")
 
@@ -909,6 +1105,27 @@ def selftest():
     assert gv([("synthwave", 100), ("cyberpunk", 90)]) is False                # look-alike, not punk
     assert gv([("indie", 100), ("seen live", 50)]) is False                    # tagged, but nothing allowed
     assert gv([]) is None                                                      # untagged -> unknown
+
+    # --- app settings + feed helpers (ADR-0011) ---
+    assert coerce_setting("genre_allow", [" Rock ", "metal", "rock"]) == ["rock", "metal"]
+    assert coerce_setting("concert_cities", ["Köln", " Essen "]) == ["Köln", "Essen"]  # case kept
+    assert coerce_setting("score_min", 1) == 1.0 and coerce_setting("consensus", 3) == 3
+    for bad in (("score_min", 1.5), ("consensus", 2.5), ("genre_filter", "yes"),
+                ("genre_allow", []), ("concert_cities", "Köln"), ("nope", 1), ("lead_days", True)):
+        try:
+            coerce_setting(*bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    c = Cfg()
+    c.apply({"genre_min_weight": 55, "consensus": "junk"})                  # junk -> default kept
+    assert c.genre_min_weight == 55 and c.consensus == c._defaults["consensus"]
+    sig = c.taste_sig
+    c.apply({})
+    assert c.genre_min_weight == c._defaults["genre_min_weight"] and c.taste_sig != sig
+    assert ma_date_iso("April 14th, 2023") == "2023-04-14" and ma_date_iso("December 1st, 2026") == "2026-12-01"
+    assert ma_date_iso("2023") == "" and ma_date_iso("") == ""
+    assert artist_key("Mötley Crüe") == "motleycrue" and artist_key(" Аркона ") == "аркона"
 
     taste_norm = {"metallica"}
     similar = {"slayer": {"name": "Slayer", "sources": ["Metallica"]}}
