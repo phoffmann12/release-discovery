@@ -109,10 +109,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var matchesKind by mutableStateOf(""); private set
     var matchesType by mutableStateOf(""); private set
     var matchesUpcoming by mutableStateOf(false); private set
+    /** Only concerts in this city; set only while [matchesKind] is "concert". */
+    var matchesCity by mutableStateOf(""); private set
+    /** The city chips: concert cities with their counts under the current filter. */
+    var cities by mutableStateOf(emptyList<Pair<String, Int>>()); private set
     private var matchesRequest = 0
+    private var citiesRequest = 0
 
-    fun setMatchesFilter(kind: String = matchesKind, match: String = matchesType, upcoming: Boolean = matchesUpcoming) {
+    fun setMatchesFilter(
+        kind: String = matchesKind, match: String = matchesType,
+        upcoming: Boolean = matchesUpcoming, city: String = matchesCity,
+    ) {
         matchesKind = kind; matchesType = match; matchesUpcoming = upcoming
+        matchesCity = if (kind == "concert") city else ""
         loadMatches()
     }
 
@@ -120,10 +129,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (more && (matchesBusy || matchesEnd)) return
         val offset = if (more) matches.size else 0
         val request = ++matchesRequest
-        call(busy = { matchesBusy = it }, block = { it.matches(matchesKind, matchesType, matchesUpcoming, offset) }) {
+        call(busy = { matchesBusy = it }, block = { it.matches(matchesKind, matchesType, matchesUpcoming, offset, city = matchesCity) }) {
             if (request != matchesRequest) return@call   // a newer filter has taken over
             matches = if (more) matches + it else it
             matchesEnd = it.size < 50
+        }
+        if (!more && matchesKind == "concert") loadCities()
+    }
+
+    private fun loadCities() {
+        val request = ++citiesRequest
+        call(block = { it.cities(matchesType, matchesUpcoming) }) {
+            if (request != citiesRequest) return@call
+            // a chosen city stays visible even when the other filters leave it nothing
+            cities = if (matchesCity.isEmpty() || it.any { (c, _) -> c == matchesCity }) it else listOf(matchesCity to 0) + it
         }
     }
 

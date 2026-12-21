@@ -38,6 +38,13 @@ class ApiTest {
         assertEquals("Köln", slayer.city)
         assertEquals("2099-02-10", slayer.date)
         assertEquals(listOf("Ghost", "Tribulation"), matches.single { it.venue == "Lanxess Arena" }.artists)
+        val dortmund = api.matches("concert", "", upcoming = false, offset = 0, city = "Dortmund")
+        assertEquals(listOf(listOf("Megadeth")), dortmund.map { it.artists })
+        assertTrue(api.matches("", "", upcoming = false, offset = 0, city = "Köln").all { it.isConcert && it.city == "Köln" })
+        val cities = api.cities("", upcoming = false)
+        assertEquals(listOf("Köln", "Dortmund"), cities.map { it.first })
+        assertEquals(matches.size, cities.sumOf { it.second })
+        assertEquals(listOf("Dortmund" to 1), api.cities("discovery", upcoming = false).filter { it.first == "Dortmund" })
         val upcoming = api.matches("", "known", upcoming = true, offset = 0)
         assertEquals(listOf("2099-01-01", "2099-01-05", "2099-01-20", "2099-02-14", "2099-03-05"), upcoming.map { it.date })
         val demo = api.matches("release", "", upcoming = false, offset = 0).single { it.type == "Demo" }

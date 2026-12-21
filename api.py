@@ -4,7 +4,8 @@ Plain stdlib HTTP + JSON, bearer-token auth on every route. Meant for the home n
 or a VPN: it speaks cleartext HTTP, so don't publish the port to the internet.
 
   GET  /api/status                      service state, counts, last error
-  GET  /api/matches?kind=&match=&order=&limit=&offset=
+  GET  /api/matches?kind=&match=&city=&order=&limit=&offset=
+  GET  /api/cities?match=&order=          concert cities with how many matches each, for a filter
   GET  /api/matches?since=<notified_at>  what was announced after that moment, oldest first
                                          (the app's notification poll, ADR-0012)
   GET  /api/settings                    effective values, env defaults, which are overridden
@@ -73,7 +74,8 @@ def status(m, con, q, body):
             "genre_filter": m.CFG.genre_filter, "counts": counts}
 
 
-def matches(m, con, q, body):
+def _filter(q):
+    """WHERE clauses shared by the match list and its city counts, plus the effective order."""
     kind = _one(q, "kind", ("release", "concert"))
     match = _one(q, "match", ("known", "discovery"))
     order = _one(q, "order", ("seen", "date")) or "seen"
@@ -88,6 +90,14 @@ def matches(m, con, q, body):
         where.append("match=?"); args.append(match)
     if order == "date":   # "what's coming up": dated items from today on, soonest first
         where.append("date>=?"); args.append(datetime.date.today().isoformat())
+    return where, args, order
+
+
+def matches(m, con, q, body):
+    where, args, order = _filter(q)
+    city = q.get("city", [""])[0]
+    if city:   # only concerts have a city, so this also narrows to concerts
+        where.append("json_extract(data, '$.city')=?"); args.append(city)
     sql = ("SELECT id, kind, match, title, date, url, notified, data, ts, notified_at FROM items"
            + (" WHERE " + " AND ".join(where) if where else "")
            + {"date": " ORDER BY date ASC, ts DESC", "announced": " ORDER BY notified_at ASC",
@@ -98,6 +108,14 @@ def matches(m, con, q, body):
                            notified=bool(n), seen=ts, notified_at=na or "")
                       for i, k, mt, t, d, u, n, data, ts, na in rows]}
 
+
+
+def cities(m, con, q, body):
+    q = dict(q, kind=["concert"])
+    where, args, _ = _filter(q)
+    rows = con.execute("SELECT json_extract(data, '$.city') AS c, COUNT(*) FROM items WHERE "
+                       + " AND ".join(where) + " GROUP BY c HAVING c<>'' ORDER BY COUNT(*) DESC, c", args)
+    return {"cities": [{"city": c, "count": n} for c, n in rows]}
 
 def get_settings(m, con, q, body):
     return settings_payload(m, con)
@@ -185,7 +203,7 @@ def log_tail(m, con, q, body):
 
 
 ROUTES = {
-    ("GET", "/api/status"): status, ("GET", "/api/matches"): matches,
+    ("GET", "/api/status"): status, ("GET", "/api/matches"): matches, ("GET", "/api/cities"): cities,
     ("GET", "/api/settings"): get_settings, ("PUT", "/api/settings"): put_settings,
     ("GET", "/api/artists"): artists, ("GET", "/api/overrides"): overrides,
     ("PUT", "/api/override"): put_override, ("POST", "/api/scan"): scan,

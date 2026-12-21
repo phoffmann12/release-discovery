@@ -3,6 +3,7 @@ package io.github.phoffmann12.releasediscovery
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -95,9 +97,23 @@ fun MatchesScreen(vm: AppViewModel) {
             Choice("Konzerte", vm.matchesKind == "concert") { vm.setMatchesFilter(kind = if (vm.matchesKind == "concert") "" else "concert") }
             ChipDivider()
             Choice("Meine Bands", vm.matchesType == "known") { vm.setMatchesFilter(match = if (vm.matchesType == "known") "" else "known") }
-            Choice("Entdeckungen", vm.matchesType == "discovery") { vm.setMatchesFilter(match = if (vm.matchesType == "discovery") "" else "discovery") }
+            Choice("Ähnliche Bands", vm.matchesType == "discovery") { vm.setMatchesFilter(match = if (vm.matchesType == "discovery") "" else "discovery") }
             ChipDivider()
             Choice("Nach Datum", vm.matchesUpcoming) { vm.setMatchesFilter(upcoming = !vm.matchesUpcoming) }
+        }
+        // Where the concerts are: only while concerts are chosen; the counts follow the other chips.
+        AnimatedVisibility(vm.matchesKind == "concert" && vm.cities.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.Place, contentDescription = "Stadt", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                vm.cities.forEach { (city, count) ->
+                    Choice("$city  $count", vm.matchesCity == city) {
+                        vm.setMatchesFilter(city = if (vm.matchesCity == city) "" else city)
+                    }
+                }
+            }
         }
         PullToRefreshBox(isRefreshing = vm.matchesBusy && vm.matches.isNotEmpty(), onRefresh = { vm.loadMatches() }, modifier = Modifier.fillMaxSize()) {
             if (vm.matches.isEmpty() && vm.matchesBusy) SkeletonCards()

@@ -38,8 +38,8 @@ m.notify = lambda *a, **k: True
 real_sleep, m.time.sleep = time.sleep, lambda s: None
 
 
-def show(i, date, venue, *acts):
-    return {"id": f"eventim:{i}", "acts": list(acts), "title": acts[0], "city": "Köln", "venue": venue,
+def show(i, date, venue, *acts, city="Köln"):
+    return {"id": f"eventim:{i}", "acts": list(acts), "title": acts[0], "city": city, "venue": venue,
             "date": date, "url": "https://www.eventim.de/"}
 
 
@@ -56,7 +56,7 @@ con = m.db()
 m.cycle(con)   # first cycle seeds silently; what follows counts as new and "notified"
 shows += [show(2, "2099-02-10", "Palladium", "Slayer"),
           show(3, "2099-03-05", "Lanxess Arena", "Ghost", "Tribulation"),
-          show(4, "2099-04-20", "Live Music Hall", "Megadeth"),
+          show(4, "2099-04-20", "Westfalenhalle", "Megadeth", city="Dortmund"),
           show(5, "2099-05-01", "Lanxess Arena", "Taylor Swift"), show(6, "2099-05-02", "Carlswerk", "Nameless")]
 releases += [release(2, "Ghost", "Skeletá Live", "Live album", "Heavy/Doom Metal", "February 14th, 2099"),
              release(3, "Tribulation", "Hamartia II", "EP", "Gothic Metal", "March 1st, 2099"),

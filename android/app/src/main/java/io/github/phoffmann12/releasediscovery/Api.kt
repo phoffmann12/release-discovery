@@ -129,11 +129,21 @@ class Api(baseUrl: String, private val token: String) {
         )
     }
 
-    /** [upcoming]: dated items from today on, soonest first — instead of newest-seen first. */
-    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50): List<MatchItem> =
+    /**
+     * [upcoming]: dated items from today on, soonest first — instead of newest-seen first.
+     * [city]: only concerts in that city (as the concert carries it, see [cities]).
+     */
+    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50, city: String = ""): List<MatchItem> =
         matchList("/api/matches" + query(
-            "kind" to kind, "match" to match, "order" to if (upcoming) "date" else "seen",
+            "kind" to kind, "match" to match, "city" to city, "order" to if (upcoming) "date" else "seen",
             "offset" to offset, "limit" to limit))
+
+    /** Concert cities with their number of matches under the same [match]/[upcoming] filter, most first. */
+    fun cities(match: String, upcoming: Boolean): List<Pair<String, Int>> {
+        val a = request("GET", "/api/cities" + query("match" to match, "order" to if (upcoming) "date" else "seen"))
+            .getJSONArray("cities")
+        return (0 until a.length()).map { a.getJSONObject(it).let { o -> o.getString("city") to o.getInt("count") } }
+    }
 
     /** What the service announced after [since] (a `notified_at`), oldest first. */
     fun matchesSince(since: String): List<MatchItem> = matchList("/api/matches" + query("since" to since, "limit" to 200))
