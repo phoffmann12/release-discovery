@@ -14,14 +14,14 @@ code, ADRs, and notifications. Don't drift to synonyms.
   gate drops**. What Spotify returns is broad and noisy; the gate is what makes it
   a rock/metal set.
 - **Genre gate** — the rule that only rock/metal artists may match (ADR-0010):
-  judged from Last.fm top tags, an artist passes iff its strongest allowed tag is
+  judged from MusicBrainz tags (ADR-0013), an artist passes iff its strongest allowed tag is
   a real one and no blocked genre outweighs it. Applied to the Taste set and the
   Similar set alike.
-- **Untagged artist** — one Last.fm has no tags for. Passes the Genre gate for the
+- **Untagged artist** — one MusicBrainz has no tags for (or doesn't know). Passes the Genre gate for the
   release feed only (a Metal Archives hit proves the genre); never matches a
   Concert.
-- **Similar artist** — an artist related to a Taste-set artist, from **Last.fm**
-  `artist.getSimilar` (ranked, 0–1 match score). See ADR-0002. Must pass the
+- **Similar artist** — an artist related to a Taste-set artist, from **ListenBrainz**
+  co-listening data, scored 0–1 against each list's top hit. See ADR-0002, ADR-0013. Must pass the
   Genre gate itself — a rock band's neighbours are not all rock.
 - **Known-artist match** — a Release whose band is in the Taste set. Serves the
   "never miss a drop" goal. Fires for *all* release types.

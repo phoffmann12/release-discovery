@@ -63,7 +63,9 @@ def status(m, con, q, body):
     return {"api": API_VERSION, "now": m.now_iso(), "running": m.STATE["running"],
             "next_scan": m.STATE["next_scan"], "last_cycle": m.kv_get(con, "last_cycle_ts"),
             "taste_refreshed": m.kv_get(con, "taste_ts"),
-            "last_error": m.kv_get(con, "last_error") or "",
+            # A failed taste refresh (e.g. MusicBrainz down, ADR-0013) does not fail the
+            # cycle — it rides on the cached sets — but the app must still hear about it.
+            "last_error": m.kv_get(con, "last_error") or m.kv_get(con, "taste_error") or "",
             "concert_last_error": m.kv_get(con, "concert_last_error") or "",
             "spotify_reauth_needed": bool(m.kv_get(con, "reauth_nagged")),
             "last_log": m.LOG[-1] if m.LOG else "",
@@ -136,7 +138,7 @@ def artists(m, con, q, body):
     total = con.execute("SELECT COUNT(*) FROM artists a" + cond, args).fetchone()[0]
     rows = con.execute(
         "SELECT a.name, a.role, a.verdict, a.sources, t.tags, o.mode FROM artists a "
-        "LEFT JOIN tags t ON t.nn=a.nn LEFT JOIN overrides o ON o.nn=a.nn" + cond
+        "LEFT JOIN mb t ON t.nn=a.nn LEFT JOIN overrides o ON o.nn=a.nn" + cond
         + " ORDER BY a.name COLLATE NOCASE LIMIT ? OFFSET ?",
         args + [_int(q, "limit", 100, 1, 500), _int(q, "offset", 0, 0, 10**9)])
     return {"total": total, "artists": [

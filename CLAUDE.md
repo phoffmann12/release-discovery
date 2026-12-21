@@ -16,7 +16,8 @@ Service (Python 3, deps in `requirements.txt`: requests, curl-cffi, spotipy):
 ```bash
 python main.py selftest          # the test suite: offline asserts, no credentials needed
 python main.py once              # one real cycle (needs .env + cached Spotify token)
-python main.py genre "Artist"    # genre-gate verdict + tags for an artist (needs LASTFM_API_KEY)
+python main.py genre "Artist"    # genre-gate verdict + MusicBrainz tags for an artist (no key)
+python main.py similar "Artist"  # ListenBrainz similar artists, scaled 0-1
 python main.py auth              # one-time Spotify login
 python main.py run               # loop forever; also starts the API if API_TOKEN is set
 python tools/api_fixture.py      # API with canned data on :8787, token "sekrit"; SIGUSR1 adds a match
@@ -60,9 +61,11 @@ both together.
 `run_loop` → `cycle(con)` every few hours, or immediately when `WAKE` is set by the API:
 
 1. `refresh_taste_if_stale` — Spotify artists (`fetch_taste`) plus allow-overrides, passed
-   through `genre_gate`; then Last.fm similar artists (`fetch_similar`), reduced by
-   `high_confidence` and gated again. Results are cached in `kv` and mirrored to the
-   `artists` table with their verdicts. A change of `Cfg.taste_sig` (any setting that
+   through `genre_gate`; then ListenBrainz similar artists (`fetch_similar`), reduced by
+   `high_confidence` and gated again. Both resolve artists to MusicBrainz ids via
+   `artist_infos` (ADR-0013): Spotify link first (100 per request), name search last —
+   MusicBrainz sheds search load, so never add per-artist searches to a hot path.
+   Results are cached in `kv` and mirrored to the `artists` table with their verdicts. A change of `Cfg.taste_sig` (any setting that
    affects the sets) forces a refresh.
 2. `run_releases` (Metal Archives via `curl_cffi` Chrome impersonation, ~1 req/s) and
    `run_concerts` (Eventim's undocumented search API, per city). Each matches against the
@@ -72,10 +75,14 @@ Things that are easy to break:
 
 - **Silent seeding.** The first scan of a feed — and of a newly added concert city —
   records everything as seen without notifying. Seeded items must not be marked `notified`.
-- **Genre gate** (ADR-0010): Last.fm top tags are classified by substring keyword in the
-  order look-alike → allow → block. An artist passes iff its strongest allow tag is
+- **Genre gate** (ADR-0010): MusicBrainz tags (votes scaled to top = 100) are
+  classified by substring keyword in the order look-alike → allow → block. An artist passes iff its strongest allow tag is
   ≥ `GENRE_MIN_WEIGHT` and ≥ its strongest block tag. **Untagged** artists pass for
-  releases only, never concerts. Tags are cached 30 days in the `tags` table.
+  releases only, never concerts. mbid + tags are cached 30+ days in `mb`, similar
+  lists 7+ days in `lb_similar`.
+- **Source failures** go through `_retry` (transient: 503/429/timeouts) and `_Breaker`
+  (25 failed requests in a row → `SourceDown`, refresh abandoned, `taste_error`
+  reported). Don't swallow `SourceDown` — it is the only alarm for a dead source.
 - **Overrides** beat the gate: allow joins the taste set at refresh time; block is applied
   at match time so it takes effect without a refresh.
 - **Failure isolation.** A failing feed alerts once and must never block the other feed;
@@ -96,8 +103,8 @@ or similar sets) inclusion in `Cfg.taste_sig`.
 
 Autocommit + WAL because the API threads and the cycle share the file. Tables: `seen`
 (dedup; a concert's identity is date + city + headliner, not the Eventim product id),
-`kv`, `tags`, `items` (the Match list), `overrides`, `artists`. Schema changes are done as
-in-place `ALTER` migrations inside `db()`.
+`kv`, `mb`, `lb_similar`, `items` (the Match list), `overrides`, `artists`. Schema
+changes are done as in-place `ALTER` migrations inside `db()`.
 
 ### Companion API (`api.py`, ADR-0011)
 

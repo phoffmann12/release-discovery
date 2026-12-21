@@ -1,7 +1,9 @@
 # ADR-0002: Discovery similarity comes from Last.fm, not Spotify
 
 ## Status
-Accepted (2026-07-14)
+Accepted (2026-07-14). Source replaced by ADR-0013 (2026-12-21): Last.fm made its read
+API Pro-only, similar artists now come from ListenBrainz. The high-confidence rule
+below is unchanged.
 
 ## Context
 Discovery matches need a "similar artist" graph seeded from the Taste set.

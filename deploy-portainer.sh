@@ -12,7 +12,7 @@
 #   export PORTAINER_URL=https://portainer.mylan          # no trailing slash
 #   export PORTAINER_API_KEY=ptr_xxx                       # UI: My account -> Access tokens
 #   export GITHUB_PAT=github_pat_xxx                        # read access to the private repo
-#   export SPOTIFY_CLIENT_ID=... SPOTIFY_CLIENT_SECRET=... LASTFM_API_KEY=...
+#   export SPOTIFY_CLIENT_ID=... SPOTIFY_CLIENT_SECRET=...
 #   export NTFY_TOPIC=metal-releases-fFshNydJCobor1tBHBPYrd5N
 #   export ENDPOINT_ID=1        # your Docker env id (run once without it to list them)
 #   # export INSECURE=1         # if Portainer uses a self-signed HTTPS cert
@@ -24,7 +24,6 @@ set -euo pipefail
 : "${GITHUB_PAT:?GitHub token with read access to the private repo}"
 : "${SPOTIFY_CLIENT_ID:?}"
 : "${SPOTIFY_CLIENT_SECRET:?}"
-: "${LASTFM_API_KEY:?}"
 : "${NTFY_TOPIC:?}"
 
 STACK_NAME="${STACK_NAME:-metal-notifier}"
@@ -53,7 +52,7 @@ payload="$(jq -n \
   --arg name "$STACK_NAME" --arg url "$REPO_URL" --arg ref "$REPO_REF" \
   --arg cf "$COMPOSE_PATH" --arg gu "$GITHUB_USER" --arg gp "$GITHUB_PAT" \
   --arg a "$SPOTIFY_CLIENT_ID" --arg b "$SPOTIFY_CLIENT_SECRET" \
-  --arg c "$LASTFM_API_KEY" --arg d "$NTFY_TOPIC" \
+  --arg d "$NTFY_TOPIC" \
   '{
      name: $name,
      repositoryURL: $url,
@@ -65,7 +64,6 @@ payload="$(jq -n \
      env: [
        {name:"SPOTIFY_CLIENT_ID",     value:$a},
        {name:"SPOTIFY_CLIENT_SECRET", value:$b},
-       {name:"LASTFM_API_KEY",        value:$c},
        {name:"NTFY_TOPIC",            value:$d}
      ]
    }')"

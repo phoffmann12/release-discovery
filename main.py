@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Metal-release notifier. See CONTEXT.md + docs/adr/ for the design.
 
-Pipeline: Spotify taste -> genre gate (Last.fm tags: rock/metal only, ADR-0010) ->
-Last.fm similar (high-confidence, gated too) -> scan Metal Archives ->
+Pipeline: Spotify taste -> genre gate (MusicBrainz tags: rock/metal only, ADR-0010,
+ADR-0013) -> ListenBrainz similar (high-confidence, gated too) -> scan Metal Archives ->
 normalized-name match -> ntfy push, one per new release. The same
 taste/similar sets also drive an opt-in concert scan of Eventim (ADR-0008). Either
 feed can be switched off on its own: RELEASES_ENABLED / CONCERT_CITIES (ADR-0009).
@@ -13,9 +13,10 @@ Commands:
   python main.py once      # one scan cycle, then exit
   python main.py auth      # one-time interactive Spotify login
   python main.py selftest  # run the built-in asserts
-  python main.py genre "Band" ["Band 2" ...]   # show Last.fm tags + genre-gate verdict
+  python main.py genre "Band" ["Band 2" ...]   # MusicBrainz tags + genre-gate verdict
+  python main.py similar "Band"                # ListenBrainz similar artists, scaled
 """
-import os, sys, re, json, html, time, sqlite3, threading, unicodedata, datetime, collections
+import os, sys, re, json, html, time, zlib, sqlite3, threading, unicodedata, datetime, collections
 import requests
 from curl_cffi import requests as cffi_requests
 import spotipy
@@ -30,13 +31,13 @@ def _env_bool(v):
 
 
 # ADR-0010 genre gate defaults. All three lists are lowercase SUBSTRING keywords matched
-# against Last.fm tag names. A tag is classified in this order: look-alike -> ignored,
+# against MusicBrainz tag names. A tag is classified in this order: look-alike -> ignored,
 # allow -> counts for the artist, block -> counts against, anything else -> neutral.
 GENRE_ALLOW = ("rock,metal,punk,grunge,post-hardcore,melodic hardcore,deathcore,grindcore,"
                "doom,sludge,stoner,thrash,djent,screamo,crust,nwobhm,visual kei,"
                "neue deutsche härte,neue deutsche harte")
 # Tags that merely CONTAIN an allow keyword but are a different genre. Bare "hardcore" is
-# deliberately not an allow keyword at all: on Last.fm it is as much gabber as it is punk.
+# deliberately not an allow keyword at all: in crowd tagging it is as much gabber as it is punk.
 GENRE_LOOKALIKE = "cyberpunk,steampunk,daft punk,rocksteady,lovers rock,punk rap"
 GENRE_BLOCK = ("pop,hip-hop,hip hop,hiphop,rap,rnb,r&b,soul,funk,electro,dance,house,techno,"
                "trance,edm,dubstep,drum and bass,hardstyle,gabber,schlager,country,reggae,"
@@ -100,7 +101,9 @@ class Cfg:
         self.spotify_secret = e("SPOTIFY_CLIENT_SECRET", "")
         self.spotify_redirect = e("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback")
         self.spotify_cache = e("SPOTIFY_CACHE", "/data/.spotify-token")
-        self.lastfm_key = e("LASTFM_API_KEY", "")
+        # ADR-0013: MusicBrainz asks clients to name themselves with a contact (a URL or
+        # e-mail) in the User-Agent and throttles anonymous ones harder. Optional.
+        self.mb_contact = e("MUSICBRAINZ_CONTACT", "").strip()
         self.ntfy_url = e("NTFY_URL", "https://ntfy.sh").rstrip("/")
         self.ntfy_topic = e("NTFY_TOPIC", "")
         self.db = e("STATE_DB", "/data/state.db")
@@ -116,6 +119,7 @@ class Cfg:
         # this modest score floor. Set to 0 to restore the old score-free consensus (legacy OR).
         self.consensus_score_min = float(e("SIMILAR_CONSENSUS_SCORE_MIN", "0.3"))
         self.similar_limit = int(e("SIMILAR_LIMIT", "50"))
+        self.similar_ttl_days = float(e("SIMILAR_TTL_DAYS", "") or 7)
         # ADR-0010: genre gate. `e(...) or default` on purpose — a compose file passing an
         # unset variable through as "" must mean "default", not "empty list".
         self.genre_filter = _env_bool(e("GENRE_FILTER", "") or "true")
@@ -159,12 +163,16 @@ class Cfg:
         # Everything the cached taste/similar sets depend on; a change forces a refresh.
         return json.dumps([self.genre_filter, self.genre_allow, self.genre_lookalike,
                            self.genre_block, self.genre_min_weight, self.score_min,
-                           self.consensus, self.consensus_score_min])
+                           self.consensus, self.consensus_score_min,
+                           "brainz"])  # ADR-0013: the source; changing it rebuilds the sets
 
 
 CFG = Cfg()
-SESSION = requests.Session()  # Last.fm + ntfy — plain requests is fine
-SESSION.headers.update({"User-Agent": CFG.user_agent})
+# ADR-0013: MusicBrainz + ListenBrainz. An honest client name, not the browser UA: both
+# are open APIs that ask to be told who is calling.
+BRAINZ = requests.Session()
+BRAINZ.headers.update({"Accept": "application/json", "User-Agent": "release-discovery/1.0"
+                       + (f" ( {CFG.mb_contact} )" if CFG.mb_contact else "")})
 # ADR-0003: Metal Archives is Cloudflare-fronted and 403s plain requests even
 # with a browser UA (verified). curl_cffi impersonates Chrome's TLS fingerprint.
 MA_SESSION = cffi_requests.Session(impersonate="chrome")
@@ -174,16 +182,11 @@ MA_SESSION = cffi_requests.Session(impersonate="chrome")
 EVENTIM_SESSION = cffi_requests.Session(impersonate="chrome")
 
 
-def _redact(s):
-    # Last.fm sends the api_key in the request URL, so it lands in HTTPError text.
-    return s.replace(CFG.lastfm_key, "***") if CFG.lastfm_key else s
-
-
 LOG = collections.deque(maxlen=300)  # tail for /api/log — the app's window into the container
 
 
 def log(msg):
-    line = f"[{now_iso()}] {_redact(msg)}"
+    line = f"[{now_iso()}] {msg}"
     LOG.append(line)
     print(line, flush=True)
 
@@ -245,15 +248,22 @@ def _spotify():
 
 
 def fetch_taste(sp):
-    """Taste set = top ∪ playlist ∪ saved-album artists (CONTEXT.md)."""
-    names = set()
+    """Taste set = top ∪ playlist ∪ saved-album artists (CONTEXT.md), as {name: spotify
+    id}. The id ("" for local files) is how MusicBrainz finds the artist (ADR-0013)."""
+    names = {}
+
+    def add(artists):
+        for a in artists or []:
+            if a and a.get("name"):
+                if not names.get(a["name"]):
+                    names[a["name"]] = a.get("id") or ""
+
     for tr in ("medium_term", "long_term"):
-        for a in sp.current_user_top_artists(limit=50, time_range=tr)["items"]:
-            names.add(a["name"])
+        add(sp.current_user_top_artists(limit=50, time_range=tr)["items"])
     res = sp.current_user_saved_albums(limit=50)
     while res:
         for it in res["items"]:
-            names.update(a["name"] for a in it["album"]["artists"])
+            add(it["album"]["artists"])
         res = sp.next(res) if res.get("next") else None
     pls = sp.current_user_playlists(limit=50)
     while pls:
@@ -261,78 +271,227 @@ def fetch_taste(sp):
             if not pl:  # Spotify occasionally returns null playlist entries (review #11)
                 continue
             items = sp.playlist_items(pl["id"], limit=100,
-                                      fields="items(track(artists(name))),next")
+                                      fields="items(track(artists(name,id))),next")
             while items:
                 for it in items["items"]:
                     tr = it.get("track") if it else None
-                    if tr and tr.get("artists"):
-                        names.update(a["name"] for a in tr["artists"] if a.get("name"))
+                    if tr:
+                        add(tr.get("artists"))
                 items = sp.next(items) if items.get("next") else None
         pls = sp.next(pls) if pls.get("next") else None
-    names.discard("")
-    return sorted(names)
+    return names
 
 
-# ------------------------------------------------------------------- lastfm
-class _LastfmTransient(Exception):
-    """A Last.fm response worth retrying rather than aborting the whole refresh on."""
+# ---------------------------------------------------- musicbrainz + listenbrainz
+# ADR-0013. Last.fm made every read method Pro-only on 2026-12-01 (error 33, HTTP 403),
+# which silently starved both the genre gate and discovery. Tags are now MusicBrainz's,
+# the Similar-artist graph ListenBrainz's: both free, no key.
+#
+# Rate limits shape the whole design. MusicBrainz allows 1 req/s and sheds its name
+# search in 30-60 s blocks whenever its servers are busy (measured: most of a minute
+# can be 503s), so a name search per artist would make a 3k-artist first run take most
+# of a day. Hence, cheapest and surest first:
+#   mbid:  the artist's Spotify link on MusicBrainz, 100 per request (exact, no
+#          same-name guessing) -> name search only for artists without that link
+#   tags:  ListenBrainz serves the MusicBrainz tags in bulk, 50 artists per request
+#   similar: ListenBrainz, one request per taste artist, cached SIMILAR_TTL_DAYS
+MB_URL = "https://musicbrainz.org/ws/2"
+LB_URL = "https://api.listenbrainz.org/1"
+LB_SIMILAR_URL = "https://labs.api.listenbrainz.org/similar-artists/json"
+# The dataset behind ListenBrainz's own "similar artists". It is a named enum value: if
+# ListenBrainz retires it, every call answers 400 and the breaker reports that.
+LB_ALGORITHM = ("session_based_days_7500_session_300_contribution_5_threshold_10_"
+                "limit_100_filter_True_skip_30")
+_GAP = {"mb": 1.0, "lb": 0.4}   # MusicBrainz: 1 req/s; ListenBrainz: 30 req per 10 s
+_BATCH_URLS, _BATCH_TAGS = 100, 50
+_last_call = {"mb": 0.0, "lb": 0.0}
 
 
-def _lastfm_get(method, artist, **extra):
-    r = SESSION.get("https://ws.audioscrobbler.com/2.0/", timeout=30, params={
-        "method": method, "artist": artist, "api_key": CFG.lastfm_key,
-        "format": "json", "autocorrect": 1, **extra})
-    r.raise_for_status()
+class _Transient(Exception):
+    """Worth retrying: the service is busy, not wrong. `wait` carries a Retry-After."""
+
+    def __init__(self, msg, wait=0.0):
+        super().__init__(msg)
+        self.wait = wait
+
+
+class SourceDown(Exception):
+    """Too many lookups in a row failed: the source is down, blocking us or changed.
+    Aborts the taste refresh (the cycle carries on with the cached sets) and is reported
+    to the user instead of being retried artist by artist for hours."""
+
+
+def _brainz_get(which, url, params):
+    gap = time.monotonic() - _last_call[which]
+    if gap < _GAP[which]:
+        time.sleep(_GAP[which] - gap)
     try:
-        data = r.json()
-    except ValueError:
-        # Last.fm intermittently answers 200 with an empty/non-JSON body (rate
-        # pressure or a transient hiccup). Retrying beats killing a refresh that's
-        # already made thousands of calls — one bad body must not black out the cycle.
-        raise _LastfmTransient(f"non-JSON body ({len(r.content)} bytes)")
-    if isinstance(data, dict) and data.get("error") == 6:
-        # "The artist you supplied could not be found" — a definitive answer, not a
-        # hiccup. Retrying it 4x per unknown artist only burns time.
-        return {}
-    if isinstance(data, dict) and data.get("error"):
-        # Documented error envelope, e.g. {"error": 29, "message": "Rate Limit Exceeded"}.
-        raise _LastfmTransient(f"api error {data['error']}: {data.get('message', '')}")
-    return data if isinstance(data, dict) else {}
-
-
-def _lastfm_similar(artist):
-    data = _lastfm_get("artist.getsimilar", artist, limit=CFG.similar_limit)
-    sim = (data.get("similarartists") or {}).get("artist", [])
-    if isinstance(sim, dict):  # Last.fm returns a bare object (not a list) for a single hit
-        sim = [sim]
-    out = []
-    for a in sim:
+        r = BRAINZ.get(url, params=params, timeout=30)
+    finally:
+        _last_call[which] = time.monotonic()
+    if r.status_code == 404:
+        return None
+    if r.status_code == 429 or r.status_code >= 500:
         try:
-            match = float(a.get("match") or 0)
-        except (TypeError, ValueError):
-            match = 0.0
-        out.append((a["name"], match))
+            wait = min(float(r.headers.get("Retry-After") or 0), 60.0)
+        except ValueError:
+            wait = 0.0
+        raise _Transient(f"HTTP {r.status_code}", wait)
+    r.raise_for_status()   # any other 4xx is a wrong request: retrying cannot help
+    try:
+        return r.json()
+    except ValueError:
+        raise _Transient(f"non-JSON body ({len(r.content)} bytes)")
+
+
+def _retry(fn, *args, attempts=8):
+    # 1+2+4+8+16+30+30 s: patient on purpose — MusicBrainz sheds load in blocks, and a
+    # lookup given up is an artist that counts as untagged until the next refresh.
+    delay = 1.0
+    for i in range(attempts):
+        try:
+            return fn(*args)
+        except (_Transient, requests.ConnectionError, requests.Timeout) as ex:
+            if i == attempts - 1:
+                raise
+            time.sleep(max(delay, getattr(ex, "wait", 0.0)))
+            delay = min(delay * 2, 30.0)
+
+
+def _int(v):
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _scale_tags(votes):
+    """[(tag, votes)] -> [(tag, weight)] strongest first, scaled so the top tag is 100 —
+    GENRE_MIN_WEIGHT reads the same as it did with Last.fm. MusicBrainz tag counts are
+    votes and can be negative (down-voted); those and zero-vote tags are dropped."""
+    votes = [(str(n), _int(c)) for n, c in votes if n]
+    votes = [(n, c) for n, c in votes if c > 0]
+    if not votes:
+        return []
+    top = max(c for _, c in votes)
+    return sorted(((n, round(100 * c / top)) for n, c in votes), key=lambda x: -x[1])[:20]
+
+
+def _mb_phrase(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def mb_pick(name, artists):
+    """The search hit that IS `name`: same artist_key on its name or one of its aliases.
+    Of several same-named artists (MusicBrainz has five bands called Ghost) the one with
+    the most tag votes wins — the one people actually listen to — then MusicBrainz's own
+    score. None if no hit carries the name: a fuzzy near-miss must not lend its tags."""
+    key = artist_key(name)
+    hits = []
+    for a in artists or []:
+        names = [a.get("name")] + [x.get("name") for x in a.get("aliases") or [] if isinstance(x, dict)]
+        if a.get("id") and key in {artist_key(n) for n in names if n}:
+            hits.append(a)
+    if not hits:
+        return None
+    return max(hits, key=lambda a: (sum(max(_int(t.get("count")), 0) for t in a.get("tags") or []
+                                        if isinstance(t, dict)), _int(a.get("score"))))
+
+
+def mb_search(name):
+    """mbid by name, "" if MusicBrainz has no artist of that name. The last resort."""
+    q = _mb_phrase(name)
+    data = _retry(_brainz_get, "mb", f"{MB_URL}/artist",
+                  {"query": f"artist:{q} OR alias:{q}", "fmt": "json", "limit": 10})
+    a = mb_pick(name, (data or {}).get("artists"))
+    return a["id"] if a else ""
+
+
+def mb_urls_parse(data):
+    """{spotify_id: mbid} from a MusicBrainz url lookup. One resource comes back as a
+    bare url object, several as {"urls": [...]}; unknown resources are simply absent. A
+    Spotify profile linked to more than one artist is ambiguous and left out."""
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for u in data["urls"] if "urls" in data else [data]:
+        sid = (u.get("resource") or "").rstrip("/").rsplit("/", 1)[-1]
+        ids = {(r.get("artist") or {}).get("id") for r in u.get("relations") or []
+               if r.get("target-type") == "artist"} - {None}
+        if sid and len(ids) == 1:
+            out[sid] = ids.pop()
     return out
 
 
-def _lastfm_toptags(artist):
-    """[(tag, weight)] strongest first. Last.fm normalizes weights so the top tag is 100."""
-    data = _lastfm_get("artist.gettoptags", artist)
-    tags = (data.get("toptags") or {}).get("tag", [])
-    if isinstance(tags, dict):  # same bare-object quirk as getsimilar
-        tags = [tags]
-    out = []
-    for t in tags:
-        try:
-            out.append((str(t["name"]), int(t.get("count") or 0)))
-        except (KeyError, TypeError, ValueError):
+def mb_by_spotify(spotify_ids):
+    params = [("resource", f"https://open.spotify.com/artist/{s}") for s in spotify_ids]
+    return mb_urls_parse(_retry(_brainz_get, "mb", f"{MB_URL}/url",
+                                params + [("inc", "artist-rels"), ("fmt", "json")]))
+
+
+def lb_tags_parse(data):
+    """{mbid: tags} from ListenBrainz's artist metadata. Unknown mbids are absent."""
+    out = {}
+    for a in data or []:
+        if not isinstance(a, dict):
             continue
-    out.sort(key=lambda x: -x[1])
-    return out[:20]  # the tail is weight-0 noise; no need to cache it
+        tags = _scale_tags((t.get("tag"), t.get("count")) for t in (a.get("tag") or {}).get("artist") or []
+                           if isinstance(t, dict))
+        for m in {a.get("artist_mbid"), a.get("mbid")} - {None, ""}:
+            out[m] = tags   # both: a merged artist answers under its new mbid
+    return out
+
+
+def lb_tags(mbids):
+    return lb_tags_parse(_retry(_brainz_get, "lb", f"{LB_URL}/metadata/artist/",
+                                {"artist_mbids": ",".join(mbids), "inc": "tag"}))
+
+
+def lb_scale(rows):
+    """ListenBrainz rows -> [(name, mbid, score)], strongest first. Its scores are raw
+    co-listening counts (2060 for Metallica next to Ghost, 41 at a small band's tail), so
+    each list is scaled against its own top hit: 1.0 = "the most similar artist there
+    is", the scale SIMILAR_SCORE_MIN and SIMILAR_CONSENSUS_SCORE_MIN were set on."""
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("name") or not r.get("artist_mbid"):
+            continue
+        try:
+            out.append((str(r["name"]), str(r["artist_mbid"]), float(r.get("score") or 0)))
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: -x[2])
+    top = out[0][2] if out else 0
+    return [(n, m, s / top) for n, m, s in out] if top > 0 else []
+
+
+def lb_similar(mbid):
+    return lb_scale(_retry(_brainz_get, "lb", LB_SIMILAR_URL,
+                           {"artist_mbids": mbid, "algorithm": LB_ALGORITHM}))
+
+
+class _Breaker:
+    """Counts requests that still failed after their retries. One is bad luck and only
+    costs the artists it was for; LIMIT in a row means the source itself is gone —
+    Last.fm going Pro-only cost 13 hours of retries per refresh before anyone noticed."""
+    LIMIT = 25
+
+    def __init__(self, source):
+        self.source, self.run, self.failed = source, 0, 0
+
+    def ok(self):
+        self.run = 0
+
+    def fail(self, ex):
+        self.run += 1
+        self.failed += 1
+        if self.run >= self.LIMIT:
+            raise SourceDown(f"{self.source}: {self.LIMIT} requests in a row failed "
+                             f"(last: {type(ex).__name__}: {ex})")
 
 
 class _Progress:
-    """Logs "what: i/n" at most every 30 s, so a long Last.fm pass is visible in the log
+    """Logs "what: i/n" at most every 30 s, so a long first pass is visible in the log
     and the companion app without flooding either when everything comes from cache."""
 
     def __init__(self, what, total):
@@ -341,44 +500,121 @@ class _Progress:
     def step(self, i, failed):
         if time.time() - self.last >= 30:
             self.last = time.time()
-            log(f"{self.what}: {i}/{self.total}" + (f", {failed} Last.fm failures" if failed else ""))
+            log(f"{self.what}: {i}/{self.total}" + (f", {failed} failed requests" if failed else ""))
 
 
-def _lastfm_retry(fn, artist, attempts=4):
-    delay = 1.0
-    for i in range(attempts):
+def _expired(ts, days, key):
+    """Cache age check with a per-key spread of up to +50 %, so a 3k-artist cache filled in
+    one first run does not expire in one go a month later and stall that cycle."""
+    return _age_hours(ts) >= days * 24 * (1 + (zlib.crc32(key.encode()) % 50) / 100)
+
+
+def artist_infos(con, artists, what):
+    """{name: (mbid, tags)} for [(name, spotify_id, mbid)] (either id may be ""), cached
+    in the `mb` table for GENRE_TAGS_TTL_DAYS. mbid "" = MusicBrainz doesn't know the
+    artist; that answer is cached too. An artist whose lookup failed is left out — the
+    caller counts it as untagged this round — and is never cached. Raises SourceDown."""
+    out, todo = {}, []
+    for name, sid, mbid in artists:
+        key = artist_key(name)
+        row = con.execute("SELECT mbid, tags, ts FROM mb WHERE nn=?", (key,)).fetchone()
+        # A cached "unknown" is not final when we now hold an mbid to look up directly.
+        if row and not _expired(row[2], CFG.genre_tags_ttl_days, key) and (row[0] or not mbid):
+            out[name] = (row[0], [tuple(t) for t in json.loads(row[1])])
+        else:
+            todo.append((name, sid, mbid))
+    if not todo:
+        return out
+    mb, lb = _Breaker("MusicBrainz"), _Breaker("ListenBrainz")
+    resolved = {n: m for n, _, m in todo if m}   # name -> mbid, "" = not on MusicBrainz
+    failed = set()
+    by_sid = [(n, s) for n, s, m in todo if s and not m]
+    if by_sid:
+        log(f"{what}: looking up {len(by_sid)} Spotify artists on MusicBrainz")
+    for i in range(0, len(by_sid), _BATCH_URLS):
+        chunk = by_sid[i:i + _BATCH_URLS]
         try:
-            return fn(artist)
-        except (_LastfmTransient, requests.RequestException):
-            if i == attempts - 1:
-                raise
-            time.sleep(delay)  # back off; helps most when Last.fm is rate-limiting us
-            delay *= 2
+            found = mb_by_spotify([s for _, s in chunk])
+            mb.ok()
+        except Exception as ex:
+            mb.fail(ex)
+            failed.update(n for n, _ in chunk)
+            continue
+        resolved.update((n, found[s]) for n, s in chunk if s in found)
+    search = [n for n, _, _ in todo if n not in resolved and n not in failed]
+    if search:
+        log(f"{what}: {len(search)} artists without a Spotify link on MusicBrainz — "
+            f"searching by name (slow: ~1/s, more while MusicBrainz is busy)")
+    progress = _Progress(f"{what}: name search", len(search))
+    for i, n in enumerate(search, 1):
+        progress.step(i, mb.failed)
+        try:
+            resolved[n] = mb_search(n)
+            mb.ok()
+        except Exception as ex:
+            mb.fail(ex)
+    ids = sorted({m for m in resolved.values() if m})
+    tags, lost = {}, set()
+    for i in range(0, len(ids), _BATCH_TAGS):
+        chunk = ids[i:i + _BATCH_TAGS]
+        try:
+            tags.update(lb_tags(chunk))
+            lb.ok()
+        except Exception as ex:
+            lb.fail(ex)
+            lost.update(chunk)
+    for n, m in resolved.items():
+        if m in lost:
+            continue
+        out[n] = (m, tags.get(m, []) if m else [])
+        con.execute("INSERT OR REPLACE INTO mb(nn, mbid, tags, ts) VALUES(?, ?, ?, ?)",
+                    (artist_key(n), m, json.dumps(out[n][1]), now_iso()))
+    return out
 
 
-def fetch_similar(taste_names):
-    cand, failed = {}, 0
+def similar_of(con, mbid):
+    """ListenBrainz similar artists of one mbid, cached SIMILAR_TTL_DAYS: co-listening
+    moves slowly, and without the cache every daily taste refresh re-asks for all of
+    them. The whole list is cached; SIMILAR_LIMIT is applied by the caller."""
+    row = con.execute("SELECT data, ts FROM lb_similar WHERE mbid=?", (mbid,)).fetchone()
+    if row and not _expired(row[1], CFG.similar_ttl_days, mbid):
+        return [tuple(x) for x in json.loads(row[0])]
+    pairs = lb_similar(mbid)
+    con.execute("INSERT OR REPLACE INTO lb_similar(mbid, data, ts) VALUES(?, ?, ?)",
+                (mbid, json.dumps(pairs), now_iso()))
+    return pairs
+
+
+def fetch_similar(con, taste_names, ids=None):
+    """Similar-artist candidates of the taste set. `ids`: {name: (spotify_id, mbid)}."""
+    ids = ids or {}
+    infos = artist_infos(con, [(n, *ids.get(n, ("", ""))) for n in taste_names], "similar")
+    cand, unknown, lb = {}, 0, _Breaker("ListenBrainz")
     progress = _Progress("similar artists", len(taste_names))
     for i, artist in enumerate(taste_names, 1):
-        progress.step(i, failed)
-        try:
-            pairs = _lastfm_retry(_lastfm_similar, artist)
-        except Exception:
-            # One artist that still fails after retries is skipped, not fatal: a partial
-            # Similar set is far better than falling all the way back to (often empty)
-            # cached taste and aborting the cycle.
-            failed += 1
+        progress.step(i, lb.failed)
+        mbid = infos.get(artist, ("", []))[0]
+        if not mbid:
+            unknown += 1    # not on MusicBrainz (or its lookup failed): no similar list
             continue
-        for name, match in pairs:
+        try:
+            pairs = similar_of(con, mbid)
+            lb.ok()
+        except Exception as ex:
+            # One artist that still fails after retries is skipped, not fatal: a partial
+            # Similar set is far better than falling back to cached taste.
+            lb.fail(ex)
+            continue
+        for name, sim_mbid, score in pairs[:CFG.similar_limit]:
             nn = normalize(name)
             if not nn:
                 continue
-            e = cand.setdefault(nn, {"name": name, "sources": set(), "score": 0.0})
+            e = cand.setdefault(nn, {"name": name, "mbid": sim_mbid, "sources": set(), "score": 0.0})
             e["sources"].add(artist)
-            e["score"] = max(e["score"], match)
-        time.sleep(0.25)  # ponytail: gentle on Last.fm; drop if it's ever slow
-    if failed:
-        log(f"Last.fm: {failed}/{len(taste_names)} artists skipped after retries")
+            e["score"] = max(e["score"], score)
+    log(f"similar artists: {len(taste_names)} taste artists -> {len(cand)} candidates"
+        + (f", {unknown} without an mbid" if unknown else "")
+        + (f", {lb.failed} failed requests" if lb.failed else ""))
     return cand
 
 
@@ -397,7 +633,7 @@ def high_confidence(cand, taste_norm):
         strong = e["score"] >= CFG.score_min
         consensus = len(e["sources"]) >= CFG.consensus and e["score"] >= CFG.consensus_score_min
         if strong or consensus:
-            out[nn] = {"name": e["name"], "sources": sorted(e["sources"])}
+            out[nn] = {"name": e["name"], "mbid": e.get("mbid", ""), "sources": sorted(e["sources"])}
     return out
 
 
@@ -405,7 +641,7 @@ def high_confidence(cand, taste_norm):
 # ADR-0010. The Spotify taste set is everything the account ever touched — party
 # playlists, pop, hip-hop — and without a gate all of it (plus its similar artists) is
 # matched against Eventim, which has no genre notion of its own. So every artist, taste
-# and similar alike, must look like rock/metal on Last.fm before it may match anything.
+# and similar alike, must look like rock/metal on MusicBrainz before it may match anything.
 def _tag_kind(tag):
     t = tag.lower().strip()
     if any(k in t for k in CFG.genre_lookalike):
@@ -418,7 +654,7 @@ def _tag_kind(tag):
 
 
 def genre_verdict(tags):
-    """True = rock/metal, False = something else, None = Last.fm has no tags (unknown).
+    """True = rock/metal, False = something else, None = no tags (unknown).
     Rock/metal means: the strongest allowed tag is a real tag (>= GENRE_MIN_WEIGHT of 100),
     not a stray one, AND no blocked genre outweighs it. The second half is what keeps out
     the pop act that also carries "pop rock" somewhere down its list."""
@@ -435,47 +671,30 @@ def artist_key(name):
     return normalize(name) or (name or "").strip().lower()
 
 
-def artist_tags(con, name):
-    """Last.fm top tags for one artist, cached in the state DB (tags barely move, and a
-    2.4k-artist taste set is 10+ minutes of throttled calls). Raises on a Last.fm failure
-    — failures are never cached."""
-    key = artist_key(name)
-    row = con.execute("SELECT tags, ts FROM tags WHERE nn=?", (key,)).fetchone()
-    if row and _age_hours(row[1]) < CFG.genre_tags_ttl_days * 24:
-        return [tuple(t) for t in json.loads(row[0])]
-    tags = _lastfm_retry(_lastfm_toptags, name)
-    time.sleep(0.25)  # same courtesy as fetch_similar
-    con.execute("INSERT OR REPLACE INTO tags(nn, tags, ts) VALUES(?, ?, ?)",
-                (key, json.dumps(tags), now_iso()))
-    return tags
-
-
-def genre_gate(con, names, what, overrides=None):
+def genre_gate(con, names, what, overrides=None, ids=None):
     """{name: "pass" | "untagged" | "drop"} for every name. "untagged" artists are kept
     for the release feed only, where a Metal Archives hit is itself the genre proof; the
     concert feed has no such proof and drops them (see cycle). A manual override
-    (ADR-0011) beats the tags either way; with GENRE_FILTER off only overrides apply."""
-    overrides = overrides or {}
-    out, failed = {}, 0
-    progress = _Progress(f"genre gate ({what})", len(names))
-    for i, name in enumerate(names, 1):
-        progress.step(i, failed)
-        mode = (overrides.get(artist_key(name)) or {}).get("mode")
-        if mode == "block":
+    (ADR-0011) beats the tags either way; with GENRE_FILTER off only overrides apply.
+    `ids`: {name: (spotify_id, mbid)}, whatever is known — see artist_infos."""
+    overrides, ids = overrides or {}, ids or {}
+    mode = {n: (overrides.get(artist_key(n)) or {}).get("mode") for n in names}
+    ask = [n for n in names if mode[n] not in ("block", "allow") and CFG.genre_filter]
+    infos = artist_infos(con, [(n, *ids.get(n, ("", ""))) for n in ask], what)
+    out = {}
+    for name in names:
+        if mode[name] == "block":
             out[name] = "drop"
-        elif mode == "allow" or not CFG.genre_filter:
+        elif mode[name] == "allow" or not CFG.genre_filter:
             out[name] = "pass"
         else:
-            try:
-                verdict = genre_verdict(artist_tags(con, name))
-            except Exception:
-                failed += 1      # treated as untagged this round, retried on the next refresh
-                verdict = None
+            verdict = genre_verdict(infos[name][1]) if name in infos else None
             out[name] = {True: "pass", False: "drop", None: "untagged"}[verdict]
     n = {v: sum(1 for x in out.values() if x == v) for v in ("pass", "untagged", "drop")}
+    failed = len(ask) - sum(1 for x in ask if x in infos)
     log(f"genre gate ({what}): {len(out)} artists -> {n['pass']} rock/metal, "
         f"{n['untagged']} untagged (releases only), {n['drop']} dropped"
-        + (f", {failed} Last.fm failures" if failed else ""))
+        + (f", {failed} lookups failed" if failed else ""))
     return out
 
 
@@ -693,16 +912,20 @@ def match_concerts(events, taste_norm, similar):
 
 
 # --------------------------------------------------------------------- state
-def db():
+def db(path=None):
     # Autocommit + WAL: the companion API (ADR-0011) reads and writes this file from its
-    # own threads while a cycle is running, and a cycle can spend minutes inside Last.fm
-    # calls — it must never sit on a write lock for that long. Every statement commits on
-    # its own; the few multi-statement updates open an explicit BEGIN.
-    con = sqlite3.connect(CFG.db, timeout=30, isolation_level=None)
+    # own threads while a cycle is running, and a first taste build can spend a long time
+    # in MusicBrainz calls — it must never sit on a write lock for that long. Every
+    # statement commits on its own; the few multi-statement updates open an explicit BEGIN.
+    con = sqlite3.connect(path or CFG.db, timeout=30, isolation_level=None)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)")
-    con.execute("CREATE TABLE IF NOT EXISTS tags(nn TEXT PRIMARY KEY, tags TEXT, ts TEXT)")
+    # ADR-0013: per-artist MusicBrainz answers (mbid + tags) and ListenBrainz similar
+    # lists. The Last.fm tag cache they replace is dropped.
+    con.execute("DROP TABLE IF EXISTS tags")
+    con.execute("CREATE TABLE IF NOT EXISTS mb(nn TEXT PRIMARY KEY, mbid TEXT, tags TEXT, ts TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS lb_similar(mbid TEXT PRIMARY KEY, data TEXT, ts TEXT)")
     # ADR-0011: what the companion app shows and steers.
     con.execute("CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, kind TEXT, match TEXT, "
                 "title TEXT, date TEXT, url TEXT, notified INTEGER, data TEXT, ts TEXT)")
@@ -793,7 +1016,7 @@ def notify(title, message, url=None, tags=None):
         # ADR-0012: no ntfy configured — the companion app is the notification channel.
         # "Delivered" then means "recorded for the app to pick up", so report success.
         return True
-    payload = {"topic": CFG.ntfy_topic, "title": _redact(title), "message": _redact(message)}
+    payload = {"topic": CFG.ntfy_topic, "title": title, "message": message}
     if url:
         payload["click"] = url
     if tags:
@@ -845,30 +1068,38 @@ def refresh_taste_if_stale(con):
     cached_taste, cached_similar = kv_get(con, "taste"), kv_get(con, "similar") or {}
     try:
         log("refreshing taste: fetching Spotify library")
-        spotify = fetch_taste(_spotify())
+        spotify = fetch_taste(_spotify())   # {name: spotify id}
         overrides = get_overrides(con)
         # An "allow" override on a band Spotify doesn't know makes it a followed band.
         have = {artist_key(n) for n in spotify}
-        names = sorted(spotify + [o["name"] for k, o in overrides.items()
+        names = sorted(list(spotify) + [o["name"] for k, o in overrides.items()
                                   if o["mode"] == "allow" and k not in have])
-        log(f"taste: {len(names)} artists; genre-gating via Last.fm tags (cached after the first run)")
-        taste_v = genre_gate(con, names, "taste", overrides)
+        ids = {n: (sid, "") for n, sid in spotify.items()}
+        log(f"taste: {len(names)} artists; genre-gating via MusicBrainz tags "
+            f"(cached {CFG.genre_tags_ttl_days:.0f}+ days)")
+        taste_v = genre_gate(con, names, "taste", overrides, ids)
         taste = sorted(n for n, v in taste_v.items() if v != "drop")
-        log(f"taste: {len(taste)} artists; querying Last.fm similar "
-            f"(~{len(taste) * 0.25:.0f}s of throttling)")
-        cand = high_confidence(fetch_similar(taste), norm_set(taste))
+        log(f"taste: {len(taste)} artists; querying ListenBrainz similar "
+            f"(cached {CFG.similar_ttl_days:.0f}+ days)")
+        cand = high_confidence(fetch_similar(con, taste, ids), norm_set(taste))
         # Similar artists of a rock band are not all rock; gate them the same way.
-        similar_v = genre_gate(con, [e["name"] for e in cand.values()], "similar", overrides)
+        similar_v = genre_gate(con, [e["name"] for e in cand.values()], "similar", overrides,
+                               {e["name"]: ("", e.get("mbid", "")) for e in cand.values()})
         similar = {nn: e for nn, e in cand.items() if similar_v[e["name"]] != "drop"}
     except SpotifyOauthError:
         _nag_reauth(con)
         log("spotify token missing or expired; continuing on cached taste")
         return cached_taste or [], cached_similar
     except Exception as ex:
-        # review #5: a transient Spotify/Last.fm failure shouldn't black out the MA
-        # scan for a whole cycle — fall back to cached taste when we have it.
+        # review #5: a transient Spotify/MusicBrainz failure shouldn't black out the MA
+        # scan for a whole cycle — fall back to cached taste when we have it. But say so:
+        # a source that stays down (SourceDown, ADR-0013) must not go unnoticed for weeks.
         if cached_taste is not None:
-            log(f"taste refresh failed ({type(ex).__name__}: {ex}); using cached taste")
+            msg = f"{type(ex).__name__}: {ex}"
+            log(f"taste refresh failed ({msg}); using cached taste")
+            if kv_get(con, "taste_error") != msg:
+                notify("Taste refresh failed", msg[:300], tags=["warning"])
+                kv_set(con, "taste_error", msg)
             return cached_taste, cached_similar
         log(f"taste refresh failed ({type(ex).__name__}: {ex}); no cached taste — aborting cycle")
         raise
@@ -887,6 +1118,7 @@ def refresh_taste_if_stale(con):
         kv_set(con, "taste_sig", sig)
         kv_set(con, "taste_ts", now_iso())
         kv_set(con, "reauth_nagged", False)
+        kv_set(con, "taste_error", "")
         con.execute("DELETE FROM artists")
         con.executemany("INSERT OR IGNORE INTO artists(nn, name, role, verdict, sources) "
                         "VALUES(?, ?, ?, ?, ?)", rows)
@@ -916,9 +1148,9 @@ def run_concerts(con, taste_norm, similar):
         events = scan_concerts()
     except Exception as ex:
         msg = f"{type(ex).__name__}: {ex}"
-        log(f"concert scan failed: {_redact(msg)}")
+        log(f"concert scan failed: {msg}")
         if kv_get(con, "concert_last_error") != msg:
-            notify("Concert scan error", _redact(msg)[:300], tags=["warning"])
+            notify("Concert scan error", msg[:300], tags=["warning"])
             kv_set(con, "concert_last_error", msg)
         return
     kv_set(con, "concert_last_error", "")
@@ -1062,7 +1294,7 @@ def run_loop():
         try:
             cycle(con)
         except Exception as ex:
-            msg = _redact(f"{type(ex).__name__}: {ex}")
+            msg = f"{type(ex).__name__}: {ex}"
             log(f"cycle error: {msg}")
             if kv_get(con, "last_error") != msg:  # don't spam repeats
                 notify("Metal notifier error", msg[:300], tags=["warning"])
@@ -1080,8 +1312,7 @@ def run_loop():
 
 def require_env():
     missing = [k for k, v in {
-        "SPOTIFY_CLIENT_ID": CFG.spotify_id, "SPOTIFY_CLIENT_SECRET": CFG.spotify_secret,
-        "LASTFM_API_KEY": CFG.lastfm_key}.items() if not v]
+        "SPOTIFY_CLIENT_ID": CFG.spotify_id, "SPOTIFY_CLIENT_SECRET": CFG.spotify_secret}.items() if not v]
     # ADR-0012: one notification channel is required — ntfy, or the companion app (which
     # needs the API). Both is fine.
     if not CFG.ntfy_topic and not CFG.api_token:
@@ -1198,6 +1429,85 @@ def selftest():
     ck, cd = match_concerts(events, taste_norm, similar)
     assert [e["id"] for e in ck] == ["a", "e"], [e["id"] for e in ck]
     assert [e["id"] for e in cd] == ["b"] and cd[0]["sources"] == ["Metallica"]
+
+    # --- MusicBrainz + ListenBrainz (ADR-0013) ---
+    scaled = _scale_tags([("heavy metal", 16), ("hard rock", 11), ("pop rock", "2"),
+                          ("sucks", -1), ("metal", 0), (None, 5), ("odd", "junk")])
+    assert scaled == [("heavy metal", 100), ("hard rock", 69), ("pop rock", 12)], scaled
+    assert _scale_tags([("x", -2)]) == [] and _scale_tags([]) == []
+    assert genre_verdict(scaled) is True
+    ghost = {"id": "swe", "name": "Ghost", "score": 100,
+             "tags": [{"name": "heavy metal", "count": 16}, {"name": "hard rock", "count": 11}]}
+    jp ={"id": "jp", "name": "Ghost", "score": 100, "tags": [{"name": "psychedelic rock", "count": 2}]}
+    near = {"id": "near", "name": "Ghost Bath", "score": 90, "tags": [{"name": "black metal", "count": 40}]}
+    assert mb_pick("Ghost", [jp, near, ghost])["id"] == "swe"     # best-tagged namesake wins
+    assert mb_pick("Ghost", [near]) is None                        # near-miss lends no tags
+    hosen = {"id": "dth", "name": "Die Toten Hosen", "aliases": [{"name": "Tote Hosen"}]}
+    assert mb_pick("Tote Hosen", [hosen])["id"] == "dth"          # alias counts as the name
+    assert mb_pick("The Ghost", [ghost])["id"] == "swe"           # same artist_key
+    assert _mb_phrase('Say "Hi" \\o/') == '"Say \\"Hi\\" \\\\o/"'
+
+    lb = lb_scale([{"artist_mbid": "b", "name": "B", "score": 100},
+                   {"artist_mbid": "a", "name": "A", "score": 400},
+                   {"artist_mbid": "", "name": "no id", "score": 999},
+                   {"artist_mbid": "c", "name": "C", "score": "junk"}, "junk"])
+    assert lb == [("A", "a", 1.0), ("B", "b", 0.25)], lb
+    assert lb_scale([]) == [] and lb_scale(None) == []
+    assert lb_scale([{"artist_mbid": "z", "name": "Z", "score": 0}]) == []
+
+    br = _Breaker("X")
+    for _ in range(_Breaker.LIMIT - 1):
+        br.fail(ValueError("boom"))
+    br.ok()                                    # one success resets the run
+    br.fail(ValueError("boom"))
+    try:
+        for _ in range(_Breaker.LIMIT):
+            br.fail(ValueError("boom"))
+        raise AssertionError("breaker never tripped")
+    except SourceDown as ex:
+        assert "X: 25 requests in a row failed" in str(ex) and br.failed == 2 * _Breaker.LIMIT - 1
+
+    # Wire formats, from real responses (trimmed).
+    one = {"resource": "https://open.spotify.com/artist/S1",
+           "relations": [{"target-type": "artist", "artist": {"id": "m1"}}]}
+    assert mb_urls_parse(one) == {"S1": "m1"}                      # single resource: bare object
+    two = {"urls": [one, {"resource": "https://open.spotify.com/artist/S2", "relations": [
+        {"target-type": "artist", "artist": {"id": "x"}}, {"target-type": "artist", "artist": {"id": "y"}}]}]}
+    assert mb_urls_parse(two) == {"S1": "m1"} and mb_urls_parse(None) == {}  # ambiguous S2 left out
+    meta = [{"artist_mbid": "m1", "mbid": "m1", "tag": {"artist": [
+        {"tag": "pop", "count": 42}, {"tag": "country", "count": 28, "genre_mbid": "g"}]}},
+        {"artist_mbid": "m2", "mbid": "m2", "tag": {}}]
+    assert lb_tags_parse(meta) == {"m1": [("pop", 100), ("country", 67)], "m2": []}
+
+    # artist_infos with the network stubbed: cache first, then an mbid we hold, then the
+    # Spotify link, then a name search; a failed batch is neither answered nor cached.
+    calls = []
+    stubs = {
+        "mb_by_spotify": lambda sids: calls.append(("url", tuple(sids))) or {"S1": "m1"},
+        "mb_search": lambda n: calls.append(("search", n)) or {"Searched": "m3"}.get(n, ""),
+        "lb_tags": lambda ids: calls.append(("tags", tuple(ids))) or {
+            "m1": [("metal", 100)], "m3": [("pop", 100)], "m9": [("rock", 100)]},
+    }
+    real = {k: globals()[k] for k in stubs}
+    globals().update(stubs)
+    try:
+        c = db(":memory:")
+        c.execute("INSERT INTO mb VALUES('cached', 'm0', '[[\"doom\", 100]]', ?)", (now_iso(),))
+        got = artist_infos(c, [("Cached", "S0", ""), ("Linked", "S1", ""), ("Unlinked", "S5", ""),
+                               ("Searched", "", ""), ("Similar", "", "m9")], "test")
+        assert got == {"Cached": ("m0", [("doom", 100)]), "Linked": ("m1", [("metal", 100)]),
+                       "Unlinked": ("", []), "Searched": ("m3", [("pop", 100)]),
+                       "Similar": ("m9", [("rock", 100)])}, got
+        assert calls == [("url", ("S1", "S5")), ("search", "Unlinked"), ("search", "Searched"),
+                         ("tags", ("m1", "m3", "m9"))], calls
+        calls.clear()
+        assert artist_infos(c, [("Linked", "S1", ""), ("Unlinked", "S5", "")], "test") == {
+            "Linked": ("m1", [("metal", 100)]), "Unlinked": ("", [])} and calls == []   # all cached
+        globals()["lb_tags"] = lambda ids: (_ for _ in ()).throw(_Transient("HTTP 503"))
+        assert artist_infos(c, [("New", "", "m7")], "test") == {}
+        assert c.execute("SELECT COUNT(*) FROM mb WHERE nn='new'").fetchone()[0] == 0
+    finally:
+        globals().update(real)
     print("selftest OK")
 
 
@@ -1211,17 +1521,32 @@ if __name__ == "__main__":
     elif cmd == "selftest":
         selftest()
     elif cmd == "genre":
-        # Tuning aid: why did (or didn't) an artist pass? Needs only LASTFM_API_KEY.
-        if not CFG.lastfm_key or len(sys.argv) < 3:
-            sys.exit('usage: LASTFM_API_KEY=... python main.py genre "Artist" ["Artist 2" ...]')
+        # Tuning aid: why did (or didn't) an artist pass? Needs no credentials. Looks the
+        # names up by search, so it is slow while MusicBrainz sheds search load.
+        if len(sys.argv) < 3:
+            sys.exit('usage: python main.py genre "Artist" ["Artist 2" ...]')
+        infos = artist_infos(db(":memory:"), [(n, "", "") for n in sys.argv[2:]], "genre")
         for name in sys.argv[2:]:
-            tags = _lastfm_retry(_lastfm_toptags, name)
+            if name not in infos:
+                print(f"{name}: lookup failed (MusicBrainz busy?) — try again")
+                continue
+            mbid, tags = infos[name]
             verdict = {True: "PASS", False: "DROP", None: "UNTAGGED (releases only)"}[genre_verdict(tags)]
-            print(f"{name}: {verdict}")
+            where = f"https://musicbrainz.org/artist/{mbid}" if mbid else "not on MusicBrainz"
+            print(f"{name}: {verdict}  ({where})")
             for t, w in tags[:10]:
                 print(f"  {w:3d}  {t}  [{_tag_kind(t) or '-'}]")
+    elif cmd == "similar":
+        # Tuning aid for SIMILAR_SCORE_MIN: the scaled ListenBrainz list of one artist.
+        if len(sys.argv) != 3:
+            sys.exit('usage: python main.py similar "Artist"')
+        mbid = artist_infos(db(":memory:"), [(sys.argv[2], "", "")], "similar").get(sys.argv[2], ("", []))[0]
+        if not mbid:
+            sys.exit(f"{sys.argv[2]}: not found on MusicBrainz (or MusicBrainz busy)")
+        for name, _, score in lb_similar(mbid)[:CFG.similar_limit]:
+            print(f"  {score:.2f}  {name}")
     elif cmd == "run":
         require_env()
         run_loop()
     else:
-        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest|genre)")
+        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest|genre|similar)")

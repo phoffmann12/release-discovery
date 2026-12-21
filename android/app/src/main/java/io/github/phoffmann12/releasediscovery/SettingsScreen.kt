@@ -74,7 +74,7 @@ fun SettingsScreen(vm: AppViewModel) {
                     WordList("Zählt als Rock/Metal", "Tag-Stichwort, z. B. shoegaze", d.genreAllow) { edit { copy(genreAllow = it) } }
                     WordList("Darf nicht überwiegen", "Genre, z. B. ambient", d.genreBlock) { edit { copy(genreBlock = it) } }
                     WordList("Sieht nur so aus", "Tag, z. B. cyberpunk", d.genreLookalike) { edit { copy(genreLookalike = it) } }
-                    Hint("Stichwörter sind Teile von Last.fm-Tags. Ein Künstler ist dabei, wenn sein stärkstes Rock/Metal-Tag das Mindestgewicht erreicht und kein Genre aus der zweiten Liste stärker ist.")
+                    Hint("Stichwörter sind Teile von MusicBrainz-Tags. Ein Künstler ist dabei, wenn sein stärkstes Rock/Metal-Tag das Mindestgewicht erreicht und kein Genre aus der zweiten Liste stärker ist.")
                 }
             }
             Section("Konzerte") {

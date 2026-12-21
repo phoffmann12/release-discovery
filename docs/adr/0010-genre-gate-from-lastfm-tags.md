@@ -1,7 +1,8 @@
 # ADR-0010: Only rock/metal artists may match — genre gate from Last.fm tags
 
 ## Status
-Accepted (2026-12-19)
+Accepted (2026-12-19). Source replaced by ADR-0013 (2026-12-21): the tags are now
+MusicBrainz's, read through ListenBrainz. The rule itself is unchanged.
 
 ## Context
 The Taste set is deliberately broad: every artist in the user's Spotify top lists,

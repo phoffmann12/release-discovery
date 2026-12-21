@@ -15,8 +15,7 @@ Design + decisions: [`CONTEXT.md`](CONTEXT.md) (glossary) and
 
 1. **Spotify app** — <https://developer.spotify.com/dashboard> → *Create app*.
    Add redirect URI `http://127.0.0.1:8888/callback`. Copy the Client ID + Secret.
-2. **Last.fm API key** (free) — <https://www.last.fm/api/account/create>.
-3. **ntfy** — install the app (iOS/Android/web), pick an unguessable topic name,
+2. **ntfy** — install the app (iOS/Android/web), pick an unguessable topic name,
    and subscribe to it. That topic string is your `NTFY_TOPIC`. Optional if you use
    the [companion app](#companion-app-optional) for notifications instead.
 
@@ -51,8 +50,8 @@ Repository**:
   repo's Dockerfile.
 
 **2. Environment variables.** In the stack's **Environment variables** section add
-the four required values — `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`,
-`LASTFM_API_KEY`, `NTFY_TOPIC`. (`portainer-stack.yml` reads them via `${...}`;
+the required values — `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `NTFY_TOPIC`
+(or `API_TOKEN` for the companion app). (`portainer-stack.yml` reads them via `${...}`;
 no secret lives in the repo.) Then **Deploy the stack**.
 
 **3. One-time Spotify login.** After the stack is up it'll ping your ntfy topic
@@ -112,7 +111,7 @@ RELEASES_ENABLED=false
 CONCERT_CITIES=Bochum,Dortmund,Essen,Oberhausen,Köln
 ```
 
-Spotify and Last.fm are still required and still refresh on schedule: concert
+Spotify is still required and the taste still refreshes on schedule: concert
 matching runs against the same taste + similar-band sets. Setting it false with no
 `CONCERT_CITIES` notifies about nothing, so the container exits and tells you.
 
@@ -122,19 +121,27 @@ than firing everything in the window at you.
 ## Genre gate (rock & metal only)
 
 Your Spotify library contains more than rock and metal, and Eventim lists everything.
-So every artist — yours and the similar ones — is checked against its Last.fm tags
-first (ADR-0010): it passes only if rock/metal is its **dominant** genre, i.e. its
+So every artist — yours and the similar ones — is checked against its MusicBrainz tags
+first (ADR-0010, ADR-0013): it passes only if rock/metal is its **dominant** genre, i.e. its
 strongest rock/metal tag is a real one and no other genre (pop, hip-hop, electronic,
 schlager, …) outweighs it. On by default.
 
 ```bash
-python main.py genre "Electric Callboy" "Taylor Swift"   # tags + PASS/DROP, needs LASTFM_API_KEY
+python main.py genre "Electric Callboy" "Taylor Swift"   # tags + PASS/DROP, no key needed
+python main.py similar "Ghost"                          # ListenBrainz similar artists, scaled 0-1
 ```
 
-- The first taste refresh after enabling takes longer (one extra Last.fm call per
-  artist); tags are then cached for 30 days. The log line `genre gate (taste): …`
+- Tags and similar artists come from MusicBrainz and ListenBrainz — free, no API key
+  (Last.fm made its API Pro-only in December 2026, ADR-0013). Artists are found via
+  their Spotify link on MusicBrainz, 100 per request; only artists without one are
+  searched by name, which is slow while MusicBrainz is busy. The first taste refresh
+  therefore takes minutes to a few hours; tags are then cached for 30+ days, similar
+  lists for 7+. MusicBrainz asks clients for a contact: set `MUSICBRAINZ_CONTACT` (a
+  URL or e-mail) if you like, it goes into the User-Agent.
+- If MusicBrainz or ListenBrainz keeps failing (25 requests in a row), the refresh
+  stops, scanning carries on with the last taste, and you get one error notification. The log line `genre gate (taste): …`
   tells you how many artists passed, were untagged, or were dropped.
-- Bands Last.fm has no tags for still produce **release** pushes (being on Metal
+- Bands MusicBrainz has no tags for still produce **release** pushes (being on Metal
   Archives is proof enough) but never concert pushes.
 - Too strict or too loose? Tune `GENRE_ALLOW` / `GENRE_BLOCK` / `GENRE_MIN_WEIGHT`
   (see `.env.example`); a change takes effect on the next cycle. `GENRE_FILTER=false`

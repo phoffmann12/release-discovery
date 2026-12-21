@@ -230,10 +230,10 @@ private fun ArtistSheet(row: Entry, setMode: (String?) -> Unit) {
         )
         if (a != null) {
             if (a.tags.isEmpty()) Text(
-                "Last.fm kennt keine Tags für diesen Künstler – er zählt nur für Releases, nicht für Konzerte.",
+                "MusicBrainz kennt keine Tags für diesen Künstler – er zählt nur für Releases, nicht für Konzerte.",
                 style = MaterialTheme.typography.bodyMedium,
             ) else {
-                Text("LAST.FM-TAGS", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                Text("MUSICBRAINZ-TAGS", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     a.tags.forEach { Tag(it, colors.surfaceContainerHighest, colors.onSurface) }
                 }

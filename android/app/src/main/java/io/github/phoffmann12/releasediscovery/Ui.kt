@@ -238,7 +238,7 @@ fun FirstBuild(vm: AppViewModel) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         EmptyState(
             Icons.Default.Refresh, "Der Service baut deinen Geschmack auf",
-            "Beim ersten Mal prüft er jeden Künstler aus Spotify bei Last.fm. Das kann über eine Stunde dauern; " +
+            "Beim ersten Mal prüft er jeden Künstler aus Spotify bei MusicBrainz. Das kann bis zu ein paar Stunden dauern; " +
                 "bis dahin gibt es keine Funde und keine Künstlerliste.",
         )
         vm.status?.lastLog?.substringAfter("] ")?.takeIf { it.isNotBlank() }?.let {

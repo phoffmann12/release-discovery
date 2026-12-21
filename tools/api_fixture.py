@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Serve the companion API with canned data — no Spotify, Last.fm, Metal Archives or Eventim.
+"""Serve the companion API with canned data — no Spotify, MusicBrainz,
+ListenBrainz, Metal Archives or Eventim.
 
 For developing the Android app and for its ApiTest:
 
     python tools/api_fixture.py [port]        # token: sekrit
     RD_TEST_URL=http://127.0.0.1:8787 gradle test      (in android/)
 
-The data goes through the real pipeline (genre gate, matching, match list), only the four
-network sources are stubbed, so the API answers exactly as the service would.
+The data goes through the real pipeline (genre gate, matching, match list), only the network
+sources are stubbed, so the API answers exactly as the service would.
 """
 import os, sys, tempfile, time
 
-os.environ.update(STATE_DB=os.path.join(tempfile.mkdtemp(), "state.db"), LASTFM_API_KEY="fixture-key",
-                  NTFY_TOPIC="fixture", CONCERT_CITIES="Köln", API_TOKEN="sekrit")
+os.environ.update(STATE_DB=os.path.join(tempfile.mkdtemp(), "state.db"), NTFY_TOPIC="fixture", CONCERT_CITIES="Köln", API_TOKEN="sekrit")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import main as m, api
 
@@ -28,9 +28,11 @@ TAGS = {
 }
 SIMILAR = {"Metallica": [("Megadeth", 0.95), ("Slayer", 0.9), ("Nameless", 0.9)],
            "Ghost": [("Tribulation", 0.8), ("Lady Gaga", 0.7)]}
-m._lastfm_toptags = lambda a: TAGS.get(a, [])
-m._lastfm_similar = lambda a: SIMILAR.get(a, [])
-m.fetch_taste = lambda sp: ["Metallica", "Ghost", "Taylor Swift", "Dua Lipa", "Obscure Kvlt"]
+m.mb_search = lambda name: ("mbid:" + name) if name in TAGS else ""
+m.mb_by_spotify = lambda sids: {}
+m.lb_tags = lambda ids: {i: TAGS.get(i[5:], []) for i in ids}
+m.lb_similar = lambda mbid: [(n, "mbid:" + n, s) for n, s in SIMILAR.get(mbid[5:], [])]
+m.fetch_taste = lambda sp: {n: "" for n in ["Metallica", "Ghost", "Taylor Swift", "Dua Lipa", "Obscure Kvlt"]}
 m._spotify = lambda: None
 m.notify = lambda *a, **k: True
 real_sleep, m.time.sleep = time.sleep, lambda s: None
