@@ -31,23 +31,30 @@ class ApiTest {
         assertEquals(4, s.counts["similar"])
         assertEquals(2, s.counts["untagged"])
         assertEquals(3, s.counts["dropped"])
-        val matches = api.matches("concert", "", upcoming = false, offset = 0)
+        val matches = api.matches(MatchFilter(kind = "concert"), 0)
         val slayer = matches.single { it.artists == listOf("Slayer") }
         assertTrue(slayer.isConcert && slayer.isDiscovery && slayer.notified)
         assertEquals(listOf("Metallica"), slayer.sources)
         assertEquals("Köln", slayer.city)
         assertEquals("2099-02-10", slayer.date)
         assertEquals(listOf("Ghost", "Tribulation"), matches.single { it.venue == "Lanxess Arena" }.artists)
-        val dortmund = api.matches("concert", "", upcoming = false, offset = 0, city = "Dortmund")
+        val dortmund = api.matches(MatchFilter(kind = "concert", city = "Dortmund"), 0)
         assertEquals(listOf(listOf("Megadeth")), dortmund.map { it.artists })
-        assertTrue(api.matches("", "", upcoming = false, offset = 0, city = "Köln").all { it.isConcert && it.city == "Köln" })
-        val cities = api.cities("", upcoming = false)
+        assertTrue(api.matches(MatchFilter(city = "Köln"), 0).all { it.isConcert && it.city == "Köln" })
+        val cities = api.cities(MatchFilter())
         assertEquals(listOf("Köln", "Dortmund"), cities.map { it.first })
         assertEquals(matches.size, cities.sumOf { it.second })
-        assertEquals(listOf("Dortmund" to 1), api.cities("discovery", upcoming = false).filter { it.first == "Dortmund" })
-        val upcoming = api.matches("", "known", upcoming = true, offset = 0)
+        assertEquals(listOf("Dortmund" to 1), api.cities(MatchFilter(match = "discovery")).filter { it.first == "Dortmund" })
+        // the next 30 days: only the show 10 days out; a window sorts by date and ignores 2099
+        assertEquals(listOf(listOf("Megadeth")), api.matches(MatchFilter(kind = "concert", upcoming = true, within = 30), 0).map { it.artists })
+        // strong only: every fixture discovery is similar to just one taste artist, so known ones remain
+        val strong = api.matches(MatchFilter(kind = "concert", minSources = 2), 0)
+        assertEquals(matches.filter { !it.isDiscovery }.map { it.id }.toSet(), strong.map { it.id }.toSet())
+        assertEquals(listOf(listOf("Megadeth")), api.matches(MatchFilter(kind = "concert", minSources = 1, within = 30), 0).map { it.artists })
+        assertEquals(1, api.cities(MatchFilter(within = 30)).single().second)
+        val upcoming = api.matches(MatchFilter(match = "known", upcoming = true), 0)
         assertEquals(listOf("2099-01-01", "2099-01-05", "2099-01-20", "2099-02-14", "2099-03-05"), upcoming.map { it.date })
-        val demo = api.matches("release", "", upcoming = false, offset = 0).single { it.type == "Demo" }
+        val demo = api.matches(MatchFilter(kind = "release"), 0).single { it.type == "Demo" }
         assertEquals("Raw Black Metal", demo.genre)
         assertTrue(!demo.isConcert && !demo.isDiscovery)
         assertTrue(api.log().any { "genre gate" in it })
@@ -60,7 +67,7 @@ class ApiTest {
         assertEquals(all.map { it.notifiedAt }.sorted(), all.map { it.notifiedAt })
         assertEquals(emptyList<MatchItem>(), api.matchesSince(all.last().notifiedAt))
         assertTrue(api.status().now > all.last().notifiedAt)
-        assertTrue(api.matches("", "", upcoming = false, offset = 0).any { !it.notified && it.notifiedAt.isEmpty() })
+        assertTrue(api.matches(MatchFilter(), 0).any { !it.notified && it.notifiedAt.isEmpty() })
     }
 
     @Test fun artistsAndOverrides() {

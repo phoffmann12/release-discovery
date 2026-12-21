@@ -4,8 +4,10 @@ Plain stdlib HTTP + JSON, bearer-token auth on every route. Meant for the home n
 or a VPN: it speaks cleartext HTTP, so don't publish the port to the internet.
 
   GET  /api/status                      service state, counts, last error
-  GET  /api/matches?kind=&match=&city=&order=&limit=&offset=
-  GET  /api/cities?match=&order=          concert cities with how many matches each, for a filter
+  GET  /api/matches?kind=&match=&city=&within=&min_sources=&order=&limit=&offset=
+                     within=<days>: dated from today to that many days ahead;
+                     min_sources=<n>: known, or similar to at least n of the user's artists
+  GET  /api/cities?match=&within=&min_sources=&order=   concert cities with their match counts
   GET  /api/matches?since=<notified_at>  what was announced after that moment, oldest first
                                          (the app's notification poll, ADR-0012)
   GET  /api/settings                    effective values, env defaults, which are overridden
@@ -88,8 +90,15 @@ def _filter(q):
         where.append("kind=?"); args.append(kind)
     if match:
         where.append("match=?"); args.append(match)
+    today = datetime.date.today()
     if order == "date":   # "what's coming up": dated items from today on, soonest first
-        where.append("date>=?"); args.append(datetime.date.today().isoformat())
+        where.append("date>=?"); args.append(today.isoformat())
+    if "within" in q:     # dated from today to `within` days ahead
+        where.append("date>=? AND date<=?")
+        args += [today.isoformat(), (today + datetime.timedelta(days=_int(q, "within", 0, 0, 3650))).isoformat()]
+    if "min_sources" in q:   # drop weak discoveries: similar to fewer than n of the user's artists
+        where.append("(match='known' OR json_array_length(json_extract(data, '$.sources'))>=?)")
+        args.append(_int(q, "min_sources", 1, 1, 1000))
     return where, args, order
 
 

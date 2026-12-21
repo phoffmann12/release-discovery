@@ -10,7 +10,7 @@ For developing the Android app and for its ApiTest:
 The data goes through the real pipeline (genre gate, matching, match list), only the network
 sources are stubbed, so the API answers exactly as the service would.
 """
-import os, sys, tempfile, time
+import datetime, os, sys, tempfile, time
 
 os.environ.update(STATE_DB=os.path.join(tempfile.mkdtemp(), "state.db"), NTFY_TOPIC="fixture", CONCERT_CITIES="Köln", API_TOKEN="sekrit")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -57,7 +57,9 @@ m.cycle(con)   # first cycle seeds silently; what follows counts as new and "not
 shows += [show(2, "2099-02-10", "Palladium", "Slayer"),
           show(3, "2099-03-05", "Lanxess Arena", "Ghost", "Tribulation"),
           show(4, "2099-04-20", "Westfalenhalle", "Megadeth", city="Dortmund"),
-          show(5, "2099-05-01", "Lanxess Arena", "Taylor Swift"), show(6, "2099-05-02", "Carlswerk", "Nameless")]
+          show(5, "2099-05-01", "Lanxess Arena", "Taylor Swift"), show(6, "2099-05-02", "Carlswerk", "Nameless"),
+          # soon: inside the app's 30-day window whatever day the fixture runs
+          show(7, (datetime.date.today() + datetime.timedelta(days=10)).isoformat(), "Gloria", "Megadeth")]
 releases += [release(2, "Ghost", "Skeletá Live", "Live album", "Heavy/Doom Metal", "February 14th, 2099"),
              release(3, "Tribulation", "Hamartia II", "EP", "Gothic Metal", "March 1st, 2099"),
              release(4, "Obscure Kvlt", "Demo MMXCIX", "Demo", "Raw Black Metal", "January 20th, 2099")]

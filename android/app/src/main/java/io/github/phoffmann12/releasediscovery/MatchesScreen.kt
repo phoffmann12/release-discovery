@@ -1,8 +1,10 @@
 package io.github.phoffmann12.releasediscovery
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.CalendarContract
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -53,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -69,6 +72,29 @@ private val MONTH_YEAR = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.GERMAN)
 private val MONTH_SHORT = DateTimeFormatter.ofPattern("MMM", Locale.GERMAN)
 
 private fun day(iso: String): LocalDate? = try { LocalDate.parse(iso) } catch (e: Exception) { null }
+
+/** "Starke Treffer": a discovery must be similar to at least this many of the user's artists. */
+private const val STRONG_SOURCES = 3
+
+/** The time-window chips: days ahead → label. */
+private val WINDOWS = listOf(30 to "30 Tage", 90 to "3 Monate")
+
+/** Hands a concert to the phone's calendar app as an all-day event; the user confirms there. */
+private fun addToCalendar(context: Context, item: MatchItem): Boolean {
+    val start = day(item.date)?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli() ?: return false
+    val intent = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+        .putExtra(CalendarContract.Events.TITLE, item.title)
+        .putExtra(CalendarContract.Events.EVENT_LOCATION, listOf(item.venue, item.city).filter { it.isNotBlank() }.joinToString(", "))
+        .putExtra(CalendarContract.Events.DESCRIPTION, item.url)
+        .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+        .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
+        .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start + 24 * 3600 * 1000L)
+    return try {
+        context.startActivity(intent); true
+    } catch (e: ActivityNotFoundException) {
+        false
+    }
+}
 
 /** The list header an item falls under: its month when sorted by date, else how long ago it was found. */
 private fun groupOf(item: MatchItem, byDate: Boolean, today: LocalDate): String {
@@ -89,28 +115,40 @@ fun MatchesScreen(vm: AppViewModel) {
     LaunchedEffect(Unit) { vm.loadMatches() }
     val today = remember { LocalDate.now() }
     Column(Modifier.fillMaxSize()) {
+        val f = vm.filter
         Row(
             Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            Choice("Releases", vm.matchesKind == "release") { vm.setMatchesFilter(kind = if (vm.matchesKind == "release") "" else "release") }
-            Choice("Konzerte", vm.matchesKind == "concert") { vm.setMatchesFilter(kind = if (vm.matchesKind == "concert") "" else "concert") }
+            Choice("Releases", f.kind == "release") { vm.setMatchesFilter { copy(kind = if (kind == "release") "" else "release") } }
+            Choice("Konzerte", f.kind == "concert") { vm.setMatchesFilter { copy(kind = if (kind == "concert") "" else "concert") } }
             ChipDivider()
-            Choice("Meine Bands", vm.matchesType == "known") { vm.setMatchesFilter(match = if (vm.matchesType == "known") "" else "known") }
-            Choice("Ähnliche Bands", vm.matchesType == "discovery") { vm.setMatchesFilter(match = if (vm.matchesType == "discovery") "" else "discovery") }
+            Choice("Meine Bands", f.match == "known") { vm.setMatchesFilter { copy(match = if (match == "known") "" else "known") } }
+            Choice("Ähnliche Bands", f.match == "discovery") { vm.setMatchesFilter { copy(match = if (match == "discovery") "" else "discovery") } }
+            Choice("Starke Treffer", f.minSources > 0) {
+                vm.setMatchesFilter { copy(minSources = if (minSources > 0) 0 else STRONG_SOURCES) }
+            }
             ChipDivider()
-            Choice("Nach Datum", vm.matchesUpcoming) { vm.setMatchesFilter(upcoming = !vm.matchesUpcoming) }
+            // one choice of three: everything upcoming, or a window of it — each sorted by date
+            Choice("Nach Datum", f.upcoming && f.within == 0) {
+                vm.setMatchesFilter { copy(upcoming = !(upcoming && within == 0), within = 0) }
+            }
+            WINDOWS.forEach { (days, label) ->
+                Choice(label, f.within == days) {
+                    vm.setMatchesFilter { if (within == days) copy(upcoming = false, within = 0) else copy(upcoming = true, within = days) }
+                }
+            }
         }
         // Where the concerts are: only while concerts are chosen; the counts follow the other chips.
-        AnimatedVisibility(vm.matchesKind == "concert" && vm.cities.isNotEmpty()) {
+        AnimatedVisibility(f.kind == "concert" && vm.cities.isNotEmpty()) {
             Row(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.Outlined.Place, contentDescription = "Stadt", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 vm.cities.forEach { (city, count) ->
-                    Choice("$city  $count", vm.matchesCity == city) {
-                        vm.setMatchesFilter(city = if (vm.matchesCity == city) "" else city)
+                    Choice("$city  $count", f.city == city) {
+                        vm.setMatchesFilter { copy(city = if (this.city == city) "" else city) }
                     }
                 }
             }
@@ -122,14 +160,14 @@ fun MatchesScreen(vm: AppViewModel) {
                     if (vm.firstBuild) FirstBuild(vm)
                     else EmptyState(
                         Icons.Outlined.Notifications,
-                        if (vm.matchesUpcoming) "Nichts Anstehendes" else "Noch keine Funde",
-                        if (vm.matchesUpcoming) "Für diese Auswahl steht nichts an."
-                        else "Die Liste füllt sich mit dem nächsten Scan.",
+                        if (f == MatchFilter()) "Noch keine Funde" else "Nichts für diese Auswahl",
+                        if (f == MatchFilter()) "Die Liste füllt sich mit dem nächsten Scan."
+                        else "Tippe einen Filter oben an, um ihn wieder zu lösen.",
                     )
                 }
                 var group = ""
                 vm.matches.forEachIndexed { i, item ->
-                    val g = groupOf(item, vm.matchesUpcoming, today)
+                    val g = groupOf(item, f.upcoming, today)
                     if (g != group) {
                         group = g
                         stickyHeader(key = "header-$i", contentType = "header") { GroupHeader(g) }
@@ -225,6 +263,14 @@ private fun MatchCard(item: MatchItem, vm: AppViewModel, modifier: Modifier = Mo
                     DropdownMenuItem(
                         text = { Text(if (item.isConcert) "Tickets ansehen" else "Auf Metal Archives ansehen") },
                         onClick = { menu = false; open(context, item.url) },
+                    )
+                    if (item.isConcert && day(item.date) != null) DropdownMenuItem(
+                        text = { Text("In Kalender eintragen") },
+                        leadingIcon = { Icon(Icons.Outlined.DateRange, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            if (!addToCalendar(context, item)) vm.message = "Keine Kalender-App gefunden."
+                        },
                     )
                     if (item.artists.isNotEmpty()) HorizontalDivider()
                     item.artists.take(4).forEach { name ->

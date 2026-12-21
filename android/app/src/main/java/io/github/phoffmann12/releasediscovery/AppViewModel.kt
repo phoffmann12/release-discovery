@@ -106,22 +106,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var matches by mutableStateOf(emptyList<MatchItem>()); private set
     var matchesBusy by mutableStateOf(false); private set
     var matchesEnd by mutableStateOf(false); private set
-    var matchesKind by mutableStateOf(""); private set
-    var matchesType by mutableStateOf(""); private set
-    var matchesUpcoming by mutableStateOf(false); private set
-    /** Only concerts in this city; set only while [matchesKind] is "concert". */
-    var matchesCity by mutableStateOf(""); private set
-    /** The city chips: concert cities with their counts under the current filter. */
+    var filter by mutableStateOf(MatchFilter()); private set
+    /** The city chips: concert cities with their counts under the rest of [filter]. */
     var cities by mutableStateOf(emptyList<Pair<String, Int>>()); private set
     private var matchesRequest = 0
     private var citiesRequest = 0
 
-    fun setMatchesFilter(
-        kind: String = matchesKind, match: String = matchesType,
-        upcoming: Boolean = matchesUpcoming, city: String = matchesCity,
-    ) {
-        matchesKind = kind; matchesType = match; matchesUpcoming = upcoming
-        matchesCity = if (kind == "concert") city else ""
+    /** A city only narrows concerts, so it is dropped as soon as concerts are no longer chosen. */
+    fun setMatchesFilter(change: MatchFilter.() -> MatchFilter) {
+        filter = filter.change().let { if (it.kind == "concert") it else it.copy(city = "") }
         loadMatches()
     }
 
@@ -129,20 +122,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (more && (matchesBusy || matchesEnd)) return
         val offset = if (more) matches.size else 0
         val request = ++matchesRequest
-        call(busy = { matchesBusy = it }, block = { it.matches(matchesKind, matchesType, matchesUpcoming, offset, city = matchesCity) }) {
+        val f = filter
+        call(busy = { matchesBusy = it }, block = { it.matches(f, offset) }) {
             if (request != matchesRequest) return@call   // a newer filter has taken over
             matches = if (more) matches + it else it
             matchesEnd = it.size < 50
         }
-        if (!more && matchesKind == "concert") loadCities()
+        if (!more && f.kind == "concert") loadCities(f)
     }
 
-    private fun loadCities() {
+    private fun loadCities(f: MatchFilter) {
         val request = ++citiesRequest
-        call(block = { it.cities(matchesType, matchesUpcoming) }) {
+        call(block = { it.cities(f) }) {
             if (request != citiesRequest) return@call
             // a chosen city stays visible even when the other filters leave it nothing
-            cities = if (matchesCity.isEmpty() || it.any { (c, _) -> c == matchesCity }) it else listOf(matchesCity to 0) + it
+            cities = if (f.city.isEmpty() || it.any { (c, _) -> c == f.city }) it else listOf(f.city to 0) + it
         }
     }
 

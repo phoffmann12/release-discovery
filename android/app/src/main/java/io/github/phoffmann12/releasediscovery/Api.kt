@@ -24,6 +24,18 @@ data class MatchItem(
     val isDiscovery get() = match == "discovery"
 }
 
+/**
+ * What the match list shows. Empty strings and zeros mean "no restriction".
+ * [upcoming]: dated items from today on, soonest first — instead of newest-seen first.
+ * [city]: only concerts in that city (as the concert carries it, see [Api.cities]).
+ * [within]: dated from today to that many days ahead.
+ * [minSources]: known matches, plus discoveries similar to at least that many of the user's artists.
+ */
+data class MatchFilter(
+    val kind: String = "", val match: String = "", val upcoming: Boolean = false,
+    val city: String = "", val within: Int = 0, val minSources: Int = 0,
+)
+
 data class Status(
     /** The service's clock — cursors are compared against its timestamps, not the phone's. */
     val now: String,
@@ -129,19 +141,18 @@ class Api(baseUrl: String, private val token: String) {
         )
     }
 
-    /**
-     * [upcoming]: dated items from today on, soonest first — instead of newest-seen first.
-     * [city]: only concerts in that city (as the concert carries it, see [cities]).
-     */
-    fun matches(kind: String, match: String, upcoming: Boolean, offset: Int, limit: Int = 50, city: String = ""): List<MatchItem> =
-        matchList("/api/matches" + query(
-            "kind" to kind, "match" to match, "city" to city, "order" to if (upcoming) "date" else "seen",
-            "offset" to offset, "limit" to limit))
+    /** The query part a [MatchFilter] shares between the match list and the city counts. */
+    private fun MatchFilter.params(): Array<Pair<String, Any?>> = arrayOf(
+        "kind" to kind, "match" to match, "order" to if (upcoming) "date" else "seen",
+        "within" to within.takeIf { it > 0 }, "min_sources" to minSources.takeIf { it > 0 },
+    )
 
-    /** Concert cities with their number of matches under the same [match]/[upcoming] filter, most first. */
-    fun cities(match: String, upcoming: Boolean): List<Pair<String, Int>> {
-        val a = request("GET", "/api/cities" + query("match" to match, "order" to if (upcoming) "date" else "seen"))
-            .getJSONArray("cities")
+    fun matches(filter: MatchFilter, offset: Int, limit: Int = 50): List<MatchItem> =
+        matchList("/api/matches" + query(*filter.params(), "city" to filter.city, "offset" to offset, "limit" to limit))
+
+    /** Concert cities with their number of matches under the rest of [filter], most first. */
+    fun cities(filter: MatchFilter): List<Pair<String, Int>> {
+        val a = request("GET", "/api/cities" + query(*filter.copy(kind = "concert").params())).getJSONArray("cities")
         return (0 until a.length()).map { a.getJSONObject(it).let { o -> o.getString("city") to o.getInt("count") } }
     }
 
