@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,6 +28,7 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -40,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -95,6 +98,19 @@ fun SettingsScreen(vm: AppViewModel) {
                 SliderRow("… mit Mindest-Ähnlichkeit", percent(d.consensusScoreMin), d.consensusScoreMin.toFloat(), 0f..1f) { edit { copy(consensusScoreMin = snap(it)) } }
                 Hint("Höhere Werte bedeuten weniger, aber treffendere Entdeckungen.")
             }
+            Section("Was gemeldet wird") {
+                NOTIFY_CHOICES.forEach { (value, title, hint) ->
+                    ChoiceRow(title, hint, d.notifyFilter == value) { edit { copy(notifyFilter = value) } }
+                }
+                Hint("Gilt für neue Funde. In der Liste erscheinen trotzdem alle.")
+            }
+            Section("Spotify") {
+                SwitchRow(
+                    "Entdeckungs-Playlist",
+                    "Je zwei Songs der ähnlichen Bands, die in den nächsten 3 Monaten bei dir spielen.",
+                    d.discoveryPlaylist,
+                ) { edit { copy(discoveryPlaylist = it) } }
+            }
             if (!vm.settingsDirty && vm.settings?.overridden?.isNotEmpty() == true) {
                 TextButton(onClick = { vm.resetSettings() }, Modifier.fillMaxWidth(), enabled = !vm.settingsBusy) {
                     Text("Alles auf die Standardwerte des Containers zurücksetzen")
@@ -109,6 +125,27 @@ fun SettingsScreen(vm: AppViewModel) {
                     Button(onClick = { vm.saveSettings() }, Modifier.weight(1f), enabled = !vm.settingsBusy) { Text("Speichern") }
                 }
             }
+        }
+    }
+}
+
+/** NOTIFY_FILTER values with their German title and explanation. */
+private val NOTIFY_CHOICES = listOf(
+    Triple("all", "Alle neuen Funde", "Jede Band aus deinem Spotify und jede Entdeckung."),
+    Triple("strong", "Meine Bands und starke Entdeckungen", "Entdeckungen nur, wenn sie mindestens 3 deiner Bands ähneln."),
+    Triple("favorites", "Nur Lieblingsbands", "Deine meistgehörten Künstler auf Spotify."),
+)
+
+@Composable
+private fun ChoiceRow(title: String, hint: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected, onClick = onSelect, role = Role.RadioButton),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected, onClick = null)
+        Column(Modifier.padding(start = 12.dp).weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Hint(hint)
         }
     }
 }

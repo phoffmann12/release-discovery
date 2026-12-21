@@ -147,6 +147,24 @@ python main.py similar "Ghost"                          # ListenBrainz similar a
   (see `.env.example`); a change takes effect on the next cycle. `GENRE_FILTER=false`
   switches the gate off.
 
+## Favorites, filters and Spotify
+
+- **Favorite artists** are your Spotify top artists (last weeks, months and years;
+  ADR-0014). The app marks their matches with a heart and can list only those.
+- **`NOTIFY_FILTER`** decides which new matches are announced: `all` (default),
+  `strong` (your bands plus discoveries similar to 3+ of them) or `favorites`. The
+  others are still recorded and show up in the app. It can also be changed in the app
+  under *Filter → Was gemeldet wird*.
+- **Discovery playlist** (`DISCOVERY_PLAYLIST`, on by default; ADR-0015): a private
+  Spotify playlist, "Release Discovery · Entdeckungen live". It holds two songs of every
+  similar band with a concert near you in the next 90 days and is kept up to date
+  every cycle. Writing playlists needs one more permission: run `python main.py auth`
+  once more in the container console (as in step 3). Until then everything else runs
+  as before and the app's *Status* tab says the playlist is waiting.
+- Spotify removed "artist top tracks" from its API in February 2026. The service
+  therefore takes the first songs of the band from a Spotify search, which is close
+  to, but not exactly, their most popular ones.
+
 ## Companion app (optional)
 
 An Android app (`android/`) shows everything the service matched, shows why an artist

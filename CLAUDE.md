@@ -69,7 +69,10 @@ both together.
    affects the sets) forces a refresh.
 2. `run_releases` (Metal Archives via `curl_cffi` Chrome impersonation, ~1 req/s) and
    `run_concerts` (Eventim's undocumented search API, per city). Each matches against the
-   taste and similar sets, records matches in `items`, and notifies those not in `seen`.
+   taste and similar sets, records matches in `items`, and announces those not in `seen`
+   through `_announce`, which applies `NOTIFY_FILTER` (ADR-0014).
+3. `sync_spotify` (ADR-0015) — Spotify ids + two tracks per Discovery artist (one track
+   search each, cached in `spotify`), then the Discovery playlist. Never raises.
 
 Things that are easy to break:
 
@@ -87,6 +90,12 @@ Things that are easy to break:
   at match time so it takes effect without a refresh.
 - **Failure isolation.** A failing feed alerts once and must never block the other feed;
   Spotify auth failure keeps scanning on the last known taste.
+- **Spotify scopes.** spotipy writes the scope it *requested* into the cached token on
+  every refresh and rejects a token lacking it. `_oauth()` therefore requests exactly
+  what the cached token holds; only `auth` asks for more (`PLAYLIST_SCOPE`). Never add
+  a scope to `SCOPES` — it would lock out every existing token. Spotify's February
+  2026 API has no artist top tracks, no popularity, search limit 10, and playlist
+  writes via `/me/playlists` + `/playlists/{id}/items` (spotipy's `_post`/`_put`).
 - **`notify()`** returns True when no ntfy topic is configured (ADR-0012): an item counts
   as announced once handed to the configured channels. `require_env` demands `NTFY_TOPIC`
   or `API_TOKEN`.
@@ -103,7 +112,8 @@ or similar sets) inclusion in `Cfg.taste_sig`.
 
 Autocommit + WAL because the API threads and the cycle share the file. Tables: `seen`
 (dedup; a concert's identity is date + city + headliner, not the Eventim product id),
-`kv`, `mb`, `lb_similar`, `items` (the Match list), `overrides`, `artists`. Schema
+`kv`, `mb`, `lb_similar`, `items` (the Match list; `hidden` = swiped away in the app),
+`overrides`, `artists`, `spotify` (artist id + playlist tracks per artist key). Schema
 changes are done as in-place `ALTER` migrations inside `db()`.
 
 ### Companion API (`api.py`, ADR-0011)

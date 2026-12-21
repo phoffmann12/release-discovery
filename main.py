@@ -24,6 +24,9 @@ from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from spotipy.cache_handler import CacheFileHandler
 
 SCOPES = "user-top-read user-library-read playlist-read-private playlist-read-collaborative"
+# ADR-0015: the Discovery playlist writes to a private playlist. `auth` asks for it; a token
+# granted before that keeps working for everything else and the playlist waits for re-auth.
+PLAYLIST_SCOPE = "playlist-modify-private"
 
 
 def _env_bool(v):
@@ -48,9 +51,17 @@ def _env_list(v):
     return [x.strip().lower() for x in v.split(",") if x.strip()]
 
 
+# ADR-0014: which new matches are announced. all: every one; strong: Known-artist matches plus
+# Strong discoveries; favorites: Favorite artists only. The rest is listed silently.
+NOTIFY_FILTERS = ("all", "strong", "favorites")
+# A Strong discovery is similar to at least this many Taste-set artists (the app's chip too).
+STRONG_SOURCES = 3
+
+
 # ADR-0011: the settings the companion app may change at runtime. Env vars give the
 # defaults; a value saved through the API is stored in the state DB and overrides it.
 # kind: bool | int/float (with bounds) | words (lowercase keyword list) | names (list, case kept)
+#       | choice (one of the listed words)
 SETTINGS = {
     "releases_enabled": ("bool",),
     "lead_days": ("int", 0, 60),
@@ -64,6 +75,8 @@ SETTINGS = {
     "score_min": ("float", 0, 1),
     "consensus": ("int", 1, 50),
     "consensus_score_min": ("float", 0, 1),
+    "notify_filter": ("choice",) + NOTIFY_FILTERS,
+    "discovery_playlist": ("bool",),
 }
 
 
@@ -76,6 +89,10 @@ def coerce_setting(key, value):
     if kind == "bool":
         if not isinstance(value, bool):
             raise ValueError(f"{key}: expected true or false")
+        return value
+    if kind == "choice":
+        if value not in spec[1:]:
+            raise ValueError(f"{key}: expected one of {', '.join(spec[1:])}")
         return value
     if kind in ("words", "names"):
         if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
@@ -133,6 +150,11 @@ class Cfg:
         self.releases_enabled = _env_bool(e("RELEASES_ENABLED", "true"))
         # Concerts (ADR-0008, opt-in). Eventim's geo filter is city-based, not a radius,
         # so "near me" is a list of cities. Empty CONCERT_CITIES disables the feature.
+        # ADR-0014/0015. An unknown NOTIFY_FILTER falls back to "all" rather than going quiet.
+        self.notify_filter = (e("NOTIFY_FILTER", "") or "all").strip().lower()
+        if self.notify_filter not in NOTIFY_FILTERS:
+            self.notify_filter = "all"
+        self.discovery_playlist = _env_bool(e("DISCOVERY_PLAYLIST", "") or "true")
         self.concert_cities = [c.strip() for c in e("CONCERT_CITIES", "").split(",") if c.strip()]
         self.concert_lookahead = int(e("CONCERT_LOOKAHEAD_DAYS", "180"))
         self.concert_max_pages = int(e("CONCERT_MAX_PAGES", "120"))
@@ -212,17 +234,29 @@ def norm_set(names):
 
 
 # ------------------------------------------------------------------ spotify
-def _oauth():
+def token_scopes():
+    """What the cached Spotify token was granted (empty when there is none)."""
+    tok = CacheFileHandler(cache_path=CFG.spotify_cache).get_cached_token() or {}
+    return set((tok.get("scope") or "").split())
+
+
+def _oauth(scope=None):
+    # spotipy stores the scope it *asked for* in the cached token on every refresh, and
+    # rejects a token whose scope lacks it. So ask for exactly what the cached token was
+    # granted: asking for more would lock out an older token, asking for less would make
+    # the next refresh forget the playlist scope.
+    if scope is None:
+        scope = SCOPES + (" " + PLAYLIST_SCOPE if PLAYLIST_SCOPE in token_scopes() else "")
     return SpotifyOAuth(
         client_id=CFG.spotify_id, client_secret=CFG.spotify_secret,
-        redirect_uri=CFG.spotify_redirect, scope=SCOPES,
+        redirect_uri=CFG.spotify_redirect, scope=scope,
         cache_handler=CacheFileHandler(cache_path=CFG.spotify_cache),
         open_browser=False,
     )
 
 
 def cmd_auth():
-    oauth = _oauth()
+    oauth = _oauth(SCOPES + " " + PLAYLIST_SCOPE)
     print("1) Open this URL, log in, and approve:\n")
     print("   " + oauth.get_authorize_url() + "\n")
     print("2) Your browser redirects to a page that won't load. Copy its FULL")
@@ -279,6 +313,17 @@ def fetch_taste(sp):
                         add(tr.get("artists"))
                 items = sp.next(items) if items.get("next") else None
         pls = sp.next(pls) if pls.get("next") else None
+    return names
+
+
+def fetch_favorites(sp):
+    """Favorite artists (ADR-0014): the user's Spotify top artists over the last weeks,
+    months and years — what they actually listen to, not every band on a playlist."""
+    names = {}
+    for tr in ("short_term", "medium_term", "long_term"):
+        for a in sp.current_user_top_artists(limit=50, time_range=tr)["items"] or []:
+            if a and a.get("name"):
+                names.setdefault(a["name"], a.get("id") or "")
     return names
 
 
@@ -937,11 +982,37 @@ def db(path=None):
             con.execute("ALTER TABLE items ADD COLUMN notified_at TEXT")
         except sqlite3.OperationalError:
             pass  # another connection added it between the check and the ALTER
+    # The app can hide a match it doesn't care about; it stays recorded (and deduped).
+    if "hidden" not in [r[1] for r in con.execute("PRAGMA table_info(items)")]:
+        try:
+            con.execute("ALTER TABLE items ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+    # ADR-0015: Spotify artist id per artist key, and the tracks the Discovery playlist
+    # takes from it (NULL: not looked up yet; "[]": looked up, nothing found).
+    con.execute("CREATE TABLE IF NOT EXISTS spotify(nn TEXT PRIMARY KEY, id TEXT, tracks TEXT, ts TEXT)")
+    # Search in the Match list: normalized title + artists + venue/city/album, so "kreator"
+    # finds a support act and "koln" finds "Köln".
+    con.create_function("rd_text", 2, search_text, deterministic=True)
     con.execute("CREATE TABLE IF NOT EXISTS overrides(nn TEXT PRIMARY KEY, name TEXT, "
                 "mode TEXT, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS artists(nn TEXT PRIMARY KEY, name TEXT, role TEXT, "
                 "verdict TEXT, sources TEXT)")
     return con
+
+
+def item_artists(data):
+    """The artists of a recorded match: a concert's acts or a release's bands."""
+    return data.get("acts") or data.get("bands") or []
+
+
+def search_text(title, data):
+    try:
+        d = json.loads(data or "{}")
+    except ValueError:
+        d = {}
+    parts = [title or ""] + item_artists(d) + [d.get(k) or "" for k in ("venue", "city", "album")]
+    return " ".join(normalize(p) for p in parts if p)
 
 
 def get_overrides(con):
@@ -1043,6 +1114,174 @@ def _concert_body(e):
     return " · ".join(p for p in (acts, where, e.get("date", "")) if p)
 
 
+def wants_notice(match_kind, artists, sources, favorites):
+    """NOTIFY_FILTER (ADR-0014): is this new match announced, or only listed?"""
+    if CFG.notify_filter == "favorites":
+        return bool(norm_set(artists) & favorites)
+    if CFG.notify_filter == "strong":
+        return match_kind == "known" or len(sources or []) >= STRONG_SOURCES
+    return True
+
+
+def _announce(con, kind, match_kind, x, artists, favorites, title, body, tags):
+    """Notify one new match, or only list it when NOTIFY_FILTER leaves it out. Returns
+    "quiet" (listed, marked seen), "sent" (marked seen) or "failed" (retried next cycle)."""
+    rid = x["url"] if kind == "release" else x["id"]
+    if not wants_notice(match_kind, artists, x.get("sources"), favorites):
+        mark_seen(con, rid)
+        return "quiet"
+    if notify(title, body, url=x["url"], tags=tags):
+        mark_seen(con, rid)
+        record_item(con, kind, match_kind, x, True)
+        return "sent"
+    return "failed"
+
+
+# ------------------------------------------------------------- spotify sync
+# ADR-0015. Spotify ids for Discovery artists (the app links to them) and the Discovery
+# playlist. Spotify's February 2026 API removed artist top tracks and popularity, so a
+# track search for the artist (relevance order, at most 10 results) stands in: the first
+# of the artist's own tracks in it are close to their best known ones.
+PLAYLIST_NAME = "Release Discovery · Entdeckungen live"
+PLAYLIST_DAYS = 90        # Discovery concerts this far ahead feed the playlist
+PLAYLIST_TRACKS = 2       # per artist; 50 artists fill Spotify's 100-item replace
+SPOTIFY_LOOKUPS = 60      # searches per cycle at most; the rest waits for the next one
+SPOTIFY_TTL_DAYS = 30
+
+
+def spotify_pick(tracks, name, known_id=""):
+    """(artist id, up to PLAYLIST_TRACKS track URIs) from a track search. Only tracks the
+    artist leads count, one per title, so a remaster or live cut doesn't take a slot."""
+    key = normalize(name)
+    aid = known_id
+    for t in tracks if not aid else ():
+        aid = next((a["id"] for a in (t or {}).get("artists") or []
+                    if a.get("id") and normalize(a.get("name")) == key), "")
+        if aid:
+            break
+    if not aid:
+        return "", []
+    uris, titles = [], set()
+    for t in tracks:
+        arts = (t or {}).get("artists") or []
+        if not arts or arts[0].get("id") != aid or not t.get("uri"):
+            continue
+        title = normalize(re.split(r" - | \(", t.get("name") or "")[0])
+        if title not in titles:
+            titles.add(title)
+            uris.append(t["uri"])
+        if len(uris) == PLAYLIST_TRACKS:
+            break
+    return aid, uris
+
+
+def spotify_lookup(sp, name, known_id=""):
+    res = sp.search(q='artist:"%s"' % name.replace('"', " "), type="track", limit=10,
+                    market="from_token")
+    return spotify_pick(((res or {}).get("tracks") or {}).get("items") or [], name, known_id)
+
+
+def discovery_artists(con, similar, days):
+    """{artist key: name}: the Similar artist each Discovery concert of the next `days`
+    days matched on, soonest first. Hidden matches don't count."""
+    today = datetime.date.today()
+    out = {}
+    for (data,) in con.execute(
+            "SELECT data FROM items WHERE kind='concert' AND match='discovery' AND hidden=0 "
+            "AND date>=? AND date<=? ORDER BY date",
+            (today.isoformat(), (today + datetime.timedelta(days=days)).isoformat())):
+        hit = next((a for a in item_artists(json.loads(data)) if normalize(a) in similar), None)
+        if hit:
+            out.setdefault(artist_key(hit), hit)
+    return out
+
+
+def playlist_write(sp, pid, uris):
+    """Replace the playlist's items; create the playlist first when there is none (any
+    more). Returns its id. Endpoints as of Spotify's February 2026 API."""
+    if pid:
+        try:
+            sp._put(f"playlists/{pid}/items", payload={"uris": uris})
+            return pid
+        except spotipy.SpotifyException as ex:
+            if ex.http_status != 404:
+                raise
+    pl = sp._post("me/playlists", payload={
+        "name": PLAYLIST_NAME, "public": False,
+        "description": f"Songs von Bands, die deinen ähneln und in den nächsten {PLAYLIST_DAYS} "
+                       "Tagen in deiner Nähe spielen. Wird automatisch aktualisiert."})
+    sp._put(f"playlists/{pl['id']}/items", payload={"uris": uris})
+    return pl["id"]
+
+
+def sync_spotify(con, similar):
+    """Never raises: Spotify trouble must not cost a scan. Reported in /api/status."""
+    try:
+        sp = _spotify()
+    except SpotifyOauthError:
+        return   # the taste refresh already nags for re-auth
+    except Exception as ex:
+        kv_set(con, "spotify_error", f"{type(ex).__name__}: {ex}")
+        return
+    try:
+        _sync_spotify(con, sp, similar)
+        kv_set(con, "spotify_error", "")
+    except Exception as ex:
+        msg = f"{type(ex).__name__}: {ex}"
+        log(f"spotify sync failed: {msg}")
+        kv_set(con, "spotify_error", msg)
+
+
+def _sync_spotify(con, sp, similar):
+    playlist = discovery_artists(con, similar, PLAYLIST_DAYS)
+    targets = dict(playlist)
+    for nn, name in discovery_artists(con, similar, CFG.concert_lookahead).items():
+        targets.setdefault(nn, name)
+    since = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    for (data,) in con.execute("SELECT data FROM items WHERE kind='release' AND match='discovery' "
+                               "AND date>=?", (since,)):
+        for a in item_artists(json.loads(data)):
+            if normalize(a) in similar:
+                targets.setdefault(artist_key(a), a)
+    cache = {nn: (sid, tracks, ts) for nn, sid, tracks, ts
+             in con.execute("SELECT nn, id, tracks, ts FROM spotify")}
+    looked = 0
+    for nn, name in targets.items():
+        sid, tracks, ts = cache.get(nn, ("", None, ""))
+        if tracks is not None and _age_hours(ts) < SPOTIFY_TTL_DAYS * 24:
+            continue
+        if looked == SPOTIFY_LOOKUPS:
+            break
+        looked += 1
+        aid, uris = spotify_lookup(sp, name, sid or "")
+        con.execute("INSERT OR REPLACE INTO spotify(nn, id, tracks, ts) VALUES(?, ?, ?, ?)",
+                    (nn, aid, json.dumps(uris), now_iso()))
+    if looked:
+        log(f"spotify: looked up {looked} discovery artists")
+
+    if not CFG.discovery_playlist:
+        return
+    state = kv_get(con, "playlist") or {}
+    if PLAYLIST_SCOPE not in token_scopes():
+        if not state.get("needs_auth"):
+            log("spotify: Discovery playlist needs a Spotify re-auth (python main.py auth)")
+        kv_set(con, "playlist", dict(state, needs_auth=True))
+        return
+    tracks = {nn: json.loads(t) for nn, t in con.execute(
+        "SELECT nn, tracks FROM spotify WHERE tracks IS NOT NULL")}
+    per_artist = [tracks.get(nn) for nn in playlist if tracks.get(nn)]
+    uris = [u for t in per_artist for u in t][:100]
+    if state.get("id") and state.get("uris") == uris and not state.get("needs_auth"):
+        return
+    if not state.get("id") and not uris:
+        return   # no empty playlist in the user's library before there is anything to play
+    pid = playlist_write(sp, state.get("id"), uris)
+    kv_set(con, "playlist", {"id": pid, "url": f"https://open.spotify.com/playlist/{pid}",
+                             "uris": uris, "artists": len(per_artist), "ts": now_iso(),
+                             "needs_auth": False})
+    log(f"spotify: Discovery playlist now {len(uris)} tracks from {len(per_artist)} artists")
+
+
 # --------------------------------------------------------------------- cycle
 def _nag_reauth(con):
     # review #7: fire the re-auth nag once, not every 6h. Cleared on the next
@@ -1068,7 +1307,9 @@ def refresh_taste_if_stale(con):
     cached_taste, cached_similar = kv_get(con, "taste"), kv_get(con, "similar") or {}
     try:
         log("refreshing taste: fetching Spotify library")
-        spotify = fetch_taste(_spotify())   # {name: spotify id}
+        sp = _spotify()
+        spotify = fetch_taste(sp)   # {name: spotify id}
+        favorites = fetch_favorites(sp)
         overrides = get_overrides(con)
         # An "allow" override on a band Spotify doesn't know makes it a followed band.
         have = {artist_key(n) for n in spotify}
@@ -1114,6 +1355,13 @@ def refresh_taste_if_stale(con):
     try:
         kv_set(con, "taste", taste)
         kv_set(con, "similar", similar)
+        kv_set(con, "favorites", sorted(favorites))
+        # Spotify's own ids beat a search by name (ADR-0015); a changed id drops the tracks.
+        con.executemany("INSERT INTO spotify(nn, id, tracks, ts) VALUES(?, ?, NULL, ?) "
+                        "ON CONFLICT(nn) DO UPDATE SET id=excluded.id, tracks=NULL "
+                        "WHERE spotify.id IS NOT excluded.id",
+                        [(artist_key(n), sid, now_iso())
+                         for n, sid in list(spotify.items()) + list(favorites.items()) if sid])
         kv_set(con, "untagged", sorted(norm_set(untagged)))
         kv_set(con, "taste_sig", sig)
         kv_set(con, "taste_ts", now_iso())
@@ -1126,7 +1374,8 @@ def refresh_taste_if_stale(con):
     except Exception:
         con.execute("ROLLBACK")
         raise
-    log(f"taste refreshed: {len(taste)} artists -> {len(similar)} high-confidence similar")
+    log(f"taste refreshed: {len(taste)} artists ({len(favorites)} favorites) -> "
+        f"{len(similar)} high-confidence similar")
     return taste, similar
 
 
@@ -1187,17 +1436,17 @@ def run_concerts(con, taste_norm, similar):
                f"you'll be pinged on new ones from here on.", tags=["stadium"])
         log(f"concerts: seeded {len(new_known) + len(new_disc)} shows (no spam)")
     else:
+        favorites = norm_set(kv_get(con, "favorites") or [])
+        quiet = 0
         for e in new_known:
-            if notify(_concert_title(e), _concert_body(e), url=e["url"], tags=["stadium"]):
-                mark_seen(con, e["id"])
-                record_item(con, "concert", "known", e, True)
+            quiet += "quiet" == _announce(con, "concert", "known", e, e["acts"], favorites,
+                                   _concert_title(e), _concert_body(e), ["stadium"])
         for e in new_disc:
             body = _concert_body(e) + f"\n🔍 similar to {', '.join(e['sources'][:4])}"
-            if notify(_concert_title(e), body, url=e["url"], tags=["stadium", "mag"]):
-                mark_seen(con, e["id"])
-                record_item(con, "concert", "discovery", e, True)
+            quiet += "quiet" == _announce(con, "concert", "discovery", e, e["acts"], favorites,
+                                   _concert_title(e), body, ["stadium", "mag"])
         log(f"concerts: {len(events)} shows -> {len(new_known)} new known, "
-            f"{len(new_disc)} new discovery")
+            f"{len(new_disc)} new discovery" + (f" ({quiet} listed without a notification)" if quiet else ""))
 
 
 def run_releases(con, taste, taste_norm, similar):
@@ -1228,17 +1477,17 @@ def run_releases(con, taste, taste_norm, similar):
                f"you'll be pinged on new ones from here on.", tags=["guitar"])
         log(f"first run: seeded {len(new_known) + len(new_disc)} releases (no spam)")
     else:
+        favorites = norm_set(kv_get(con, "favorites") or [])
+        quiet = 0
         for r in new_known:
-            if notify(f"{r['band']} – {r['album']}", _meta(r), url=r["url"], tags=["guitar"]):
-                mark_seen(con, r["url"])
-                record_item(con, "release", "known", r, True)
+            quiet += "quiet" == _announce(con, "release", "known", r, r.get("bands") or [r["band"]], favorites,
+                                   f"{r['band']} – {r['album']}", _meta(r), ["guitar"])
         for r in new_disc:
             body = _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}"
-            if notify(f"{r['band']} – {r['album']}", body, url=r["url"], tags=["mag"]):
-                mark_seen(con, r["url"])
-                record_item(con, "release", "discovery", r, True)
+            quiet += "quiet" == _announce(con, "release", "discovery", r, r.get("bands") or [r["band"]], favorites,
+                                   f"{r['band']} – {r['album']}", body, ["mag"])
         log(f"scan: {len(releases)} releases -> {len(new_known)} new known, "
-            f"{len(new_disc)} new discovery")
+            f"{len(new_disc)} new discovery" + (f" ({quiet} listed without a notification)" if quiet else ""))
     return True
 
 
@@ -1246,6 +1495,13 @@ def cycle(con):
     log("cycle start")
     CFG.apply(kv_get(con, "settings"))   # ADR-0011: settings saved from the app
     taste, similar = refresh_taste_if_stale(con)
+    if kv_get(con, "favorites") is None:
+        # ADR-0014 on an install with a fresh taste cache: three calls now rather than
+        # no Favorite artists until the next refresh.
+        try:
+            kv_set(con, "favorites", sorted(fetch_favorites(_spotify())))
+        except Exception as ex:
+            log(f"favorites: Spotify top artists failed ({type(ex).__name__}: {ex})")
     # A "block" override takes effect here, at match time, so it works immediately and
     # without waiting for (or forcing) a taste refresh.
     blocked = {k for k, o in get_overrides(con).items() if o["mode"] == "block"}
@@ -1269,6 +1525,8 @@ def cycle(con):
     untagged = set(kv_get(con, "untagged") or [])
     run_concerts(con, taste_norm - untagged,
                  {nn: e for nn, e in similar.items() if nn not in untagged})
+    # ADR-0015: after the concerts, so a new Discovery concert makes it in this cycle.
+    sync_spotify(con, similar)
 
     kv_set(con, "last_error", "")
     kv_set(con, "last_cycle_ts", now_iso())
@@ -1508,6 +1766,48 @@ def selftest():
         assert c.execute("SELECT COUNT(*) FROM mb WHERE nn='new'").fetchone()[0] == 0
     finally:
         globals().update(real)
+
+    # ADR-0014: NOTIFY_FILTER and the "choice" setting kind.
+    assert coerce_setting("notify_filter", "strong") == "strong"
+    try:
+        coerce_setting("notify_filter", "some"); raise AssertionError("accepted a bad choice")
+    except ValueError:
+        pass
+    saved_filter = CFG.notify_filter
+    try:
+        favs = {"ghost"}
+        CFG.notify_filter = "all"
+        assert wants_notice("discovery", ["Nobody"], ["a"], favs)
+        CFG.notify_filter = "strong"
+        assert wants_notice("known", ["Nobody"], [], favs)
+        assert not wants_notice("discovery", ["X"], ["a", "b"], favs)
+        assert wants_notice("discovery", ["X"], ["a", "b", "c"], favs)
+        CFG.notify_filter = "favorites"
+        assert wants_notice("known", ["Tribulation", "Ghost"], [], favs)
+        assert not wants_notice("known", ["Metallica"], [], favs)
+    finally:
+        CFG.notify_filter = saved_filter
+
+    # ADR-0015: picking an artist's tracks out of a track search.
+    def tr(uri, name, *artists):
+        return {"uri": uri, "name": name, "artists": [{"id": i, "name": n} for i, n in artists]}
+    found = [tr("u0", "Feat Song", ("x", "Someone"), ("g", "Ghost")),     # not led by Ghost
+             tr("u1", "Mary On A Cross", ("g", "Ghost")),
+             tr("u2", "Mary On A Cross - Live", ("g", "Ghost")),          # same title
+             tr("u3", "Ghuleh", ("g2", "Ghost")),                          # a namesake
+             tr("u4", "Square Hammer", ("g", "Ghost")),
+             tr("u5", "Dance Macabre", ("g", "Ghost"))]
+    # the id comes from the first track naming Ghost (a feature); its tracks are those it leads
+    assert spotify_pick(found, "Ghost") == ("g", ["u1", "u4"]), spotify_pick(found, "Ghost")
+    assert spotify_pick(found, "Ghost", known_id="g2") == ("g2", ["u3"])
+    assert spotify_pick(found, "Nobody") == ("", [])
+
+    # Search text and hidden column on a fresh DB.
+    c = db(":memory:")
+    assert "hidden" in [r[1] for r in c.execute("PRAGMA table_info(items)")]
+    assert search_text("Ghost live in Köln", json.dumps({"acts": ["Ghost", "The Tribulation"], "city": "Köln"})) \
+        == "ghostliveinkoln ghost tribulation koln"
+    assert c.execute("SELECT instr(rd_text('x', ?), 'tribul')", (json.dumps({"acts": ["Tribulation"]}),)).fetchone()[0] > 0
     print("selftest OK")
 
 

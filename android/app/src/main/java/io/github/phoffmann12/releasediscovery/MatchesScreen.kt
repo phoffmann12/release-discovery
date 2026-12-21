@@ -23,8 +23,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.Lock
@@ -39,6 +46,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -50,6 +61,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,6 +86,11 @@ private val MONTH_YEAR = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.GERMAN)
 private val MONTH_SHORT = DateTimeFormatter.ofPattern("MMM", Locale.GERMAN)
 
 private fun day(iso: String): LocalDate? = try { LocalDate.parse(iso) } catch (e: Exception) { null }
+
+/** The artist on Spotify: their page when the service knows the id, else Spotify's search. */
+private fun spotifyUrl(name: String, id: String?): String =
+    if (!id.isNullOrBlank()) "https://open.spotify.com/artist/$id"
+    else "https://open.spotify.com/search/" + Uri.encode(name)
 
 /** "Starke Treffer": a discovery must be similar to at least this many of the user's artists. */
 private const val STRONG_SOURCES = 3
@@ -109,6 +128,33 @@ private fun groupOf(item: MatchItem, byDate: Boolean, today: LocalDate): String 
     }
 }
 
+/** The Funde tab's top-bar actions: search, the hidden matches, the Discovery playlist. */
+@Composable
+fun MatchesActions(vm: AppViewModel) {
+    val context = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    IconButton(onClick = { vm.toggleSearch() }) {
+        Icon(if (vm.searchOpen) Icons.Default.Close else Icons.Default.Search,
+            contentDescription = if (vm.searchOpen) "Suche schließen" else "Suchen")
+    }
+    Box {
+        IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "Weitere Aktionen") }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            val playlist = vm.status?.playlist
+            if (playlist != null && playlist.url.isNotBlank()) DropdownMenuItem(
+                text = { Text("Entdeckungs-Playlist öffnen") },
+                leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                onClick = { menu = false; open(context, playlist.url) },
+            )
+            DropdownMenuItem(
+                text = { Text(if (vm.filter.hidden) "Zurück zu allen Funden" else "Ausgeblendete anzeigen") },
+                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                onClick = { menu = false; vm.setMatchesFilter { copy(hidden = !hidden) } },
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun MatchesScreen(vm: AppViewModel) {
@@ -116,13 +162,34 @@ fun MatchesScreen(vm: AppViewModel) {
     val today = remember { LocalDate.now() }
     Column(Modifier.fillMaxSize()) {
         val f = vm.filter
+        AnimatedVisibility(vm.searchOpen) {
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { focus.requestFocus() }
+            OutlinedTextField(
+                vm.searchText, { vm.search(it) },
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(focus),
+                placeholder = { Text("Band, Ort oder Album") }, singleLine = true,
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (vm.searchText.isNotEmpty()) IconButton(onClick = { vm.search("") }) {
+                        Icon(Icons.Default.Close, contentDescription = "Suche leeren")
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            )
+        }
         Row(
             Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (f.hidden) {
+                Choice("Ausgeblendete", true) { vm.setMatchesFilter { copy(hidden = false) } }
+                ChipDivider()
+            }
             Choice("Releases", f.kind == "release") { vm.setMatchesFilter { copy(kind = if (kind == "release") "" else "release") } }
             Choice("Konzerte", f.kind == "concert") { vm.setMatchesFilter { copy(kind = if (kind == "concert") "" else "concert") } }
             ChipDivider()
+            Choice("Lieblingsbands", f.match == "favorite") { vm.setMatchesFilter { copy(match = if (match == "favorite") "" else "favorite") } }
             Choice("Meine Bands", f.match == "known") { vm.setMatchesFilter { copy(match = if (match == "known") "" else "known") } }
             Choice("Ähnliche Bands", f.match == "discovery") { vm.setMatchesFilter { copy(match = if (match == "discovery") "" else "discovery") } }
             Choice("Starke Treffer", f.minSources > 0) {
@@ -160,9 +227,16 @@ fun MatchesScreen(vm: AppViewModel) {
                     if (vm.firstBuild) FirstBuild(vm)
                     else EmptyState(
                         Icons.Outlined.Notifications,
-                        if (f == MatchFilter()) "Noch keine Funde" else "Nichts für diese Auswahl",
-                        if (f == MatchFilter()) "Die Liste füllt sich mit dem nächsten Scan."
-                        else "Tippe einen Filter oben an, um ihn wieder zu lösen.",
+                        when {
+                            f == MatchFilter() -> "Noch keine Funde"
+                            f.hidden -> "Nichts ausgeblendet"
+                            else -> "Nichts für diese Auswahl"
+                        },
+                        when {
+                            f == MatchFilter() -> "Die Liste füllt sich mit dem nächsten Scan."
+                            f.hidden -> "Wische einen Fund nach links, um ihn auszublenden."
+                            else -> "Tippe einen Filter oben an, um ihn wieder zu lösen."
+                        },
                     )
                 }
                 var group = ""
@@ -173,13 +247,38 @@ fun MatchesScreen(vm: AppViewModel) {
                         stickyHeader(key = "header-$i", contentType = "header") { GroupHeader(g) }
                     }
                     item(key = item.id, contentType = "match") {
-                        MatchCard(item, vm, Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp))
+                        SwipeToHide(item, vm, Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp))
                     }
                 }
                 if (vm.matches.isNotEmpty() && !vm.matchesEnd) item { LaunchedEffect(vm.matches.size) { vm.loadMatches(more = true) } }
             }
         }
     }
+}
+
+/** Swipe left to hide a match (or, in the hidden list, to show it again). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeToHide(item: MatchItem, vm: AppViewModel, modifier: Modifier = Modifier) {
+    val state = rememberSwipeToDismissBoxState(confirmValueChange = {
+        if (it == SwipeToDismissBoxValue.EndToStart) vm.hide(item)
+        it == SwipeToDismissBoxValue.EndToStart
+    })
+    val colors = MaterialTheme.colorScheme
+    SwipeToDismissBox(
+        state, modifier = modifier, enableDismissFromStartToEnd = false,
+        backgroundContent = {
+            Row(
+                Modifier.fillMaxSize().background(colors.errorContainer, CardDefaults.shape).padding(horizontal = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (vm.filter.hidden) "Einblenden" else "Ausblenden", color = colors.onErrorContainer,
+                    style = MaterialTheme.typography.labelLarge)
+                Icon(if (vm.filter.hidden) Icons.Default.Check else Icons.Default.Close, contentDescription = null,
+                    tint = colors.onErrorContainer)
+            }
+        },
+    ) { MatchCard(item, vm) }
 }
 
 @Composable
@@ -246,6 +345,13 @@ private fun MatchCard(item: MatchItem, vm: AppViewModel, modifier: Modifier = Mo
                 detail.filter { it.isNotBlank() }.joinToString(" · ").takeIf { it.isNotEmpty() }?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
+                if (item.favorite) Row(
+                    Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Filled.Favorite, contentDescription = null, Modifier.size(14.dp), tint = colors.primary)
+                    Text("Lieblingsband", style = MaterialTheme.typography.bodySmall, color = colors.primary)
+                }
                 if (item.isDiscovery) Row(
                     Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -272,6 +378,14 @@ private fun MatchCard(item: MatchItem, vm: AppViewModel, modifier: Modifier = Mo
                             if (!addToCalendar(context, item)) vm.message = "Keine Kalender-App gefunden."
                         },
                     )
+                    if (item.artists.isNotEmpty()) HorizontalDivider()
+                    item.artists.take(3).forEach { name ->
+                        DropdownMenuItem(
+                            text = { Text("$name auf Spotify") },
+                            leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                            onClick = { menu = false; open(context, spotifyUrl(name, item.spotify[name])) },
+                        )
+                    }
                     if (item.artists.isNotEmpty()) HorizontalDivider()
                     item.artists.take(4).forEach { name ->
                         DropdownMenuItem(

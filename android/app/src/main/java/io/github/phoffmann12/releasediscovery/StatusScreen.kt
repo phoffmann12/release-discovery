@@ -1,5 +1,8 @@
 package io.github.phoffmann12.releasediscovery
 
+import android.net.Uri
+import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,6 +71,7 @@ fun StatusScreen(vm: AppViewModel) {
             if (s.spotifyReauthNeeded) Problem("Spotify-Anmeldung abgelaufen", "Im Container `python main.py auth` ausführen und neu starten. Bis dahin läuft der Service mit dem zuletzt bekannten Geschmack.")
             if (s.lastError.isNotEmpty()) Problem("Letzter Scan fehlgeschlagen", s.lastError)
             if (s.concertLastError.isNotEmpty()) Problem("Konzert-Scan fehlgeschlagen", s.concertLastError)
+            if (s.spotifyError.isNotEmpty()) Problem("Spotify-Abgleich fehlgeschlagen", s.spotifyError)
 
             ServiceCard(s, vm)
 
@@ -80,10 +84,12 @@ fun StatusScreen(vm: AppViewModel) {
                 Stat(if (s.concertCities.isEmpty()) "aus" else "${s.counts["concerts"] ?: 0}", "Konzerte gefunden", Modifier.weight(1f))
             }
             Section("Wonach gesucht wird") {
+                Fact("Lieblingsbands (Spotify-Top-Künstler)", "${s.counts["favorites"] ?: 0}")
                 Fact("Ohne Tags (nur Releases)", "${s.counts["untagged"] ?: 0}")
                 Fact("Vom Genre-Filter aussortiert", if (s.genreFilter) "${s.counts["dropped"] ?: 0}" else "Filter aus")
                 if (s.concertCities.isNotEmpty()) Fact("Städte", s.concertCities.joinToString(", "))
             }
+            s.playlist?.takeIf { it.enabled }?.let { PlaylistSection(it) }
         }
         PushSection(vm)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Section("Darstellung") {
@@ -178,6 +184,34 @@ private fun PushSection(vm: AppViewModel) {
             else vm.setPush(on)
         }
         if (vm.pushEnabled) FilledTonalButton(onClick = { vm.pollNow() }) { Text("Jetzt prüfen") }
+    }
+}
+
+@Composable
+private fun PlaylistSection(p: Playlist) {
+    val context = LocalContext.current
+    Section("Entdeckungs-Playlist") {
+        when {
+            p.needsAuth -> Text(
+                "Spotify muss die Playlist einmal erlauben: in Portainer beim Container auf „Console“, " +
+                    "`python main.py auth` ausführen und dem Link folgen. Alles andere läuft bis dahin normal weiter.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            p.url.isBlank() -> Text(
+                "Entsteht, sobald eine ähnliche Band in den nächsten 3 Monaten bei dir spielt.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            else -> {
+                Fact("Inhalt", "${p.tracks} Songs von ${p.artists} Bands")
+                FilledTonalButton(onClick = {
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(p.url)))
+                    } catch (e: ActivityNotFoundException) {
+                        // no browser and no Spotify — nothing to open it with
+                    }
+                }) { Text("In Spotify öffnen") }
+            }
+        }
     }
 }
 

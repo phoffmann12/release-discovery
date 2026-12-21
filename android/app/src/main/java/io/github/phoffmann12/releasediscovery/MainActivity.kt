@@ -47,8 +47,10 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -95,8 +97,11 @@ fun App(vm: AppViewModel) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm.message) {
         vm.message?.let {
-            snackbar.showSnackbar(it)
+            val undo = vm.undo
+            vm.undo = null
+            val result = snackbar.showSnackbar(it, actionLabel = if (undo != null) "Rückgängig" else null, duration = SnackbarDuration.Short)
             vm.message = null
+            if (result == SnackbarResult.ActionPerformed) undo?.invoke()
         }
     }
     var tab by rememberSaveable { mutableStateOf(Tab.Matches) }
@@ -122,6 +127,7 @@ fun App(vm: AppViewModel) {
                     if (vm.configured) TopAppBar(
                         title = { Text(tab.label) },
                         actions = {
+                            if (tab == Tab.Matches) MatchesActions(vm)
                             if (tab == Tab.Status) IconButton(onClick = { vm.loadStatus() }) {
                                 Icon(Icons.Default.Refresh, contentDescription = "Status neu laden")
                             }

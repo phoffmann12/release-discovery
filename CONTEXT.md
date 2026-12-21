@@ -55,6 +55,22 @@ code, ADRs, and notifications. Don't drift to synonyms.
 - **Companion app** — the Android app in `android/`: shows the Match list and the
   Genre gate's verdict per artist, edits Settings and Overrides. All logic stays in
   the notifier.
+- **Favorite artist** — one of the user's **Spotify top artists** (short, medium and
+  long term, up to 50 each), refreshed with the Taste set (ADR-0014). What they
+  actually listen to, as opposed to every band on a playlist. A Known-artist match
+  by a Favorite artist is a **favorite match**.
+- **Strong discovery** — a Discovery match whose Similar artist is similar to at
+  least 3 Taste-set artists (ADR-0014). The app's "Starke Treffer" chip and the
+  `strong` Notification filter use it.
+- **Notification filter** — which new matches are announced (`NOTIFY_FILTER`,
+  ADR-0014): `all`, `strong` (Known-artist matches plus Strong discoveries) or
+  `favorites` (favorite matches only). The rest still lands in the Match list.
+- **Discovery playlist** — a private Spotify playlist the service keeps in step with
+  the Discovery Concerts of the next 90 days: two tracks per Similar artist
+  (ADR-0015). Needs the `playlist-modify-private` scope, i.e. one re-run of `auth`.
+- **Hidden match** — a Match-list entry the user swiped away in the app. Still
+  recorded and deduped; left out of the list, the city counts and the Discovery
+  playlist.
 - **Seen set** — Releases and Concerts already notified, so we never notify the
   same one twice. A Concert's identity is the show (date + city + headliner), not
   the ticket product, since Eventim lists one show under several product ids.

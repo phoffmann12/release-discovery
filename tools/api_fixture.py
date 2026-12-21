@@ -33,7 +33,14 @@ m.mb_by_spotify = lambda sids: {}
 m.lb_tags = lambda ids: {i: TAGS.get(i[5:], []) for i in ids}
 m.lb_similar = lambda mbid: [(n, "mbid:" + n, s) for n, s in SIMILAR.get(mbid[5:], [])]
 m.fetch_taste = lambda sp: {n: "" for n in ["Metallica", "Ghost", "Taylor Swift", "Dua Lipa", "Obscure Kvlt"]}
+m.fetch_favorites = lambda sp: {"Ghost": "sp-ghost"}   # the Favorite artist (ADR-0014)
 m._spotify = lambda: None
+# ADR-0015: a track search finds every Discovery artist; the token may write playlists
+m.spotify_lookup = lambda sp, name, known="": (known or "sp-" + m.normalize(name),
+                                               [f"spotify:track:{m.normalize(name)}-{i}" for i in (1, 2)])
+m.token_scopes = lambda: {m.PLAYLIST_SCOPE}
+PLAYLIST = []
+m.playlist_write = lambda sp, pid, uris: PLAYLIST.append(uris) or "pl1"
 m.notify = lambda *a, **k: True
 real_sleep, m.time.sleep = time.sleep, lambda s: None
 

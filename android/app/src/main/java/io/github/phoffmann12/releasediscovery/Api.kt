@@ -19,6 +19,11 @@ data class MatchItem(
     val artists: List<String>,
     val type: String, val genre: String, val city: String, val venue: String,
     val sources: List<String>,
+    /** By a Favorite artist: one of the user's Spotify top artists. */
+    val favorite: Boolean,
+    /** Spotify artist ids of [artists], where the service knows them. */
+    val spotify: Map<String, String>,
+    val hidden: Boolean,
 ) {
     val isConcert get() = kind == "concert"
     val isDiscovery get() = match == "discovery"
@@ -30,11 +35,17 @@ data class MatchItem(
  * [city]: only concerts in that city (as the concert carries it, see [Api.cities]).
  * [within]: dated from today to that many days ahead.
  * [minSources]: known matches, plus discoveries similar to at least that many of the user's artists.
+ * [match]: "known", "discovery", or "favorite" (known, by a Favorite artist).
+ * [query]: artist, title, venue, city or album contains it. [hidden]: only the hidden matches.
  */
 data class MatchFilter(
     val kind: String = "", val match: String = "", val upcoming: Boolean = false,
     val city: String = "", val within: Int = 0, val minSources: Int = 0,
+    val query: String = "", val hidden: Boolean = false,
 )
+
+/** The Discovery playlist on Spotify; [needsAuth]: the service must be re-authorized first. */
+data class Playlist(val enabled: Boolean, val url: String, val tracks: Int, val artists: Int, val needsAuth: Boolean)
 
 data class Status(
     /** The service's clock — cursors are compared against its timestamps, not the phone's. */
@@ -43,11 +54,14 @@ data class Status(
     val lastError: String, val concertLastError: String, val spotifyReauthNeeded: Boolean,
     val lastLog: String, val releasesEnabled: Boolean, val concertCities: List<String>,
     val genreFilter: Boolean, val counts: Map<String, Int>,
+    val playlist: Playlist?, val spotifyError: String,
 )
 
 data class Artist(
     val name: String, val role: String, val verdict: String, val sources: List<String>,
     val tags: List<String>, val override: String?,
+    /** One of the user's Spotify top artists (ADR-0014). */
+    val favorite: Boolean,
 )
 
 data class ArtistPage(val total: Int, val artists: List<Artist>)
@@ -60,6 +74,8 @@ data class SettingsValues(
     val genreFilter: Boolean, val genreAllow: List<String>, val genreBlock: List<String>,
     val genreLookalike: List<String>, val genreMinWeight: Int,
     val scoreMin: Double, val consensus: Int, val consensusScoreMin: Double,
+    /** "all", "strong" or "favorites": which new matches are announced. */
+    val notifyFilter: String, val discoveryPlaylist: Boolean,
 ) {
     private fun asMap(): Map<String, Any> = mapOf(
         "releases_enabled" to releasesEnabled, "lead_days" to leadDays,
@@ -67,6 +83,7 @@ data class SettingsValues(
         "genre_filter" to genreFilter, "genre_allow" to genreAllow, "genre_block" to genreBlock,
         "genre_lookalike" to genreLookalike, "genre_min_weight" to genreMinWeight,
         "score_min" to scoreMin, "consensus" to consensus, "consensus_score_min" to consensusScoreMin,
+        "notify_filter" to notifyFilter, "discovery_playlist" to discoveryPlaylist,
     )
 
     /** Only what differs from [saved] — the service keeps env defaults for everything else. */
@@ -85,6 +102,7 @@ data class SettingsValues(
             o.getJSONArray("genre_block").strings(), o.getJSONArray("genre_lookalike").strings(),
             o.getInt("genre_min_weight"), o.getDouble("score_min"), o.getInt("consensus"),
             o.getDouble("consensus_score_min"),
+            o.optString("notify_filter", "all"), o.optBoolean("discovery_playlist", true),
         )
     }
 }
@@ -138,6 +156,10 @@ class Api(baseUrl: String, private val token: String) {
             o.str("last_error"), o.str("concert_last_error"), o.optBoolean("spotify_reauth_needed"),
             o.str("last_log"), o.getBoolean("releases_enabled"), o.getJSONArray("concert_cities").strings(),
             o.getBoolean("genre_filter"), c.keys().asSequence().associateWith { c.getInt(it) },
+            o.optJSONObject("playlist")?.let {
+                Playlist(it.optBoolean("enabled"), it.str("url"), it.optInt("tracks"), it.optInt("artists"), it.optBoolean("needs_auth"))
+            },
+            o.str("spotify_error"),
         )
     }
 
@@ -145,6 +167,7 @@ class Api(baseUrl: String, private val token: String) {
     private fun MatchFilter.params(): Array<Pair<String, Any?>> = arrayOf(
         "kind" to kind, "match" to match, "order" to if (upcoming) "date" else "seen",
         "within" to within.takeIf { it > 0 }, "min_sources" to minSources.takeIf { it > 0 },
+        "q" to query.trim(), "hidden" to if (hidden) 1 else null,
     )
 
     fun matches(filter: MatchFilter, offset: Int, limit: Int = 50): List<MatchItem> =
@@ -168,7 +191,9 @@ class Api(baseUrl: String, private val token: String) {
                 o.str("date"), o.str("url"), o.optBoolean("notified"), o.str("seen"), o.str("notified_at"),
                 (o.optJSONArray("bands") ?: o.optJSONArray("acts")).strings(),
                 o.str("type"), o.str("genre"), o.str("city"), o.str("venue"),
-                o.optJSONArray("sources").strings(),
+                o.optJSONArray("sources").strings(), o.optBoolean("favorite"),
+                o.optJSONObject("spotify")?.let { s -> s.keys().asSequence().associateWith { s.getString(it) } } ?: emptyMap(),
+                o.optBoolean("hidden"),
             )
         }
     }
@@ -195,7 +220,7 @@ class Api(baseUrl: String, private val token: String) {
             Artist(
                 a.getString("name"), a.getString("role"), a.getString("verdict"),
                 a.optJSONArray("sources").strings(), a.optJSONArray("tags").strings(),
-                a.str("override").ifEmpty { null },
+                a.str("override").ifEmpty { null }, a.optBoolean("favorite"),
             )
         })
     }
@@ -212,6 +237,11 @@ class Api(baseUrl: String, private val token: String) {
     /** [mode]: "allow", "block", or null to go back to the automatic verdict. */
     fun setOverride(name: String, mode: String?): List<Override> = overrideList(
         request("PUT", "/api/override", JSONObject().put("name", name).put("mode", mode ?: JSONObject.NULL)))
+
+    /** Hides a match from the list, or shows it again. */
+    fun hide(id: String, hidden: Boolean) {
+        request("PUT", "/api/hide", JSONObject().put("id", id).put("hidden", hidden))
+    }
 
     fun scan(refreshTaste: Boolean) {
         request("POST", "/api/scan", JSONObject().put("refresh", refreshTaste))

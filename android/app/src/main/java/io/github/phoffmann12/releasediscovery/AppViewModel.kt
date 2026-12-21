@@ -8,6 +8,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -21,6 +23,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** One-shot text for the snackbar. */
     var message by mutableStateOf<String?>(null)
+    /** What the snackbar's "Rückgängig" does for the current [message]; null: no such button. */
+    var undo: (() -> Unit)? = null
+
+    private fun say(text: String, undoWith: (() -> Unit)? = null) {
+        undo = undoWith
+        message = text
+    }
 
     /** Colours from the wallpaper instead of the app's own; a property of the phone, so it survives a disconnect. */
     var dynamicColor by mutableStateOf(prefs.getBoolean("dynamic_color", false)); private set
@@ -111,6 +120,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var cities by mutableStateOf(emptyList<Pair<String, Int>>()); private set
     private var matchesRequest = 0
     private var citiesRequest = 0
+
+    /** The search field's text as typed; [filter] follows it once typing pauses. */
+    var searchText by mutableStateOf(""); private set
+    var searchOpen by mutableStateOf(false); private set
+    private var searchJob: Job? = null
+
+    fun search(text: String) {
+        searchText = text
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(300)
+            if (filter.query != text.trim()) setMatchesFilter { copy(query = text.trim()) }
+        }
+    }
+
+    fun toggleSearch() {
+        searchOpen = !searchOpen
+        if (!searchOpen && searchText.isNotEmpty()) search("")
+    }
+
+    /** Hiding is undoable from the snackbar; in the hidden list the same swipe shows it again. */
+    fun hide(item: MatchItem) {
+        val hidden = !filter.hidden
+        val before = matches
+        matches = matches.filter { it.id != item.id }
+        call(failed = { matches = before }, block = { it.hide(item.id, hidden) }) {
+            if (filter.kind == "concert") loadCities(filter)
+            say(if (hidden) "Ausgeblendet: ${item.title}" else "Wieder eingeblendet: ${item.title}") {
+                call(block = { it.hide(item.id, !hidden) }) { loadMatches() }
+            }
+        }
+    }
 
     /** A city only narrows concerts, so it is dropped as soon as concerts are no longer chosen. */
     fun setMatchesFilter(change: MatchFilter.() -> MatchFilter) {

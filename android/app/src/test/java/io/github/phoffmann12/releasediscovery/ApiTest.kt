@@ -70,6 +70,45 @@ class ApiTest {
         assertTrue(api.matches(MatchFilter(), 0).any { !it.notified && it.notifiedAt.isEmpty() })
     }
 
+    @Test fun favoritesSearchSpotifyAndHiding() {
+        assumeTrue(url.isNotEmpty())
+        val s = api.status()
+        assertEquals(1, s.counts["favorites"])
+        // the fixture's token may write playlists: the soon Megadeth show fills it
+        assertEquals(Playlist(true, "https://open.spotify.com/playlist/pl1", 2, 1, false), s.playlist)
+        assertEquals("", s.spotifyError)
+        // Ghost is the Favorite artist: its concert and its release, nothing else
+        val fav = api.matches(MatchFilter(match = "favorite"), 0)
+        assertEquals(setOf("Ghost live in Köln", "Ghost – Skeletá Live"), fav.map { it.title }.toSet())
+        assertTrue(fav.all { it.favorite && !it.isDiscovery })
+        assertEquals(mapOf("Ghost" to "sp-ghost", "Tribulation" to "sp-tribulation"), fav.single { it.isConcert }.spotify)
+        assertEquals(mapOf("Megadeth" to "sp-megadeth"),
+            api.matches(MatchFilter(kind = "concert", within = 30, upcoming = true), 0).single().spotify)
+        assertTrue(api.artists("taste", "", "ghost", 0).artists.single().favorite)
+        // search: a support act, a venue, an umlaut-free spelling of a city
+        assertEquals(setOf("Ghost live in Köln", "Tribulation – Hamartia II"), api.matches(MatchFilter(query = "tribul"), 0).map { it.title }.toSet())
+        assertEquals(listOf("Megadeth live in Dortmund"), api.matches(MatchFilter(query = "Westfalen"), 0).map { it.title })
+        assertTrue(api.matches(MatchFilter(query = "koln", kind = "concert"), 0).isNotEmpty())
+        // hiding: out of the list and the city counts, into the hidden list, and back
+        val slayer = api.matches(MatchFilter(kind = "concert"), 0).single { it.artists == listOf("Slayer") }
+        val köln = api.cities(MatchFilter()).toMap()["Köln"]!!
+        api.hide(slayer.id, true)
+        try {
+            assertTrue(api.matches(MatchFilter(kind = "concert"), 0).none { it.id == slayer.id })
+            assertEquals(köln - 1, api.cities(MatchFilter()).toMap()["Köln"])
+            assertEquals(listOf(slayer.id), api.matches(MatchFilter(hidden = true), 0).map { it.id })
+            assertTrue(api.matches(MatchFilter(hidden = true), 0).single().hidden)
+        } finally {
+            api.hide(slayer.id, false)
+        }
+        assertTrue(api.matches(MatchFilter(kind = "concert"), 0).any { it.id == slayer.id })
+        try {
+            api.hide("nope", true); throw AssertionError("hid a match that does not exist")
+        } catch (e: ApiException) {
+            assertEquals(404, e.status)
+        }
+    }
+
     @Test fun artistsAndOverrides() {
         assumeTrue(url.isNotEmpty())
         val dropped = api.artists("", "drop", "swift", 0)
@@ -86,12 +125,21 @@ class ApiTest {
     @Test fun settingsRoundTrip() {
         assumeTrue(url.isNotEmpty())
         val before = api.settings()
-        val edited = before.values.copy(genreMinWeight = 45, concertCities = listOf("Köln", "Essen"), scoreMin = 0.7)
+        assertEquals("all", before.values.notifyFilter)
+        assertTrue(before.values.discoveryPlaylist)
+        val edited = before.values.copy(genreMinWeight = 45, concertCities = listOf("Köln", "Essen"), scoreMin = 0.7,
+            notifyFilter = "favorites", discoveryPlaylist = false)
         val changes = edited.diff(before.values)
-        assertEquals(setOf("genre_min_weight", "concert_cities", "score_min"), changes.keys().asSequence().toSet())
+        val keys = setOf("genre_min_weight", "concert_cities", "score_min", "notify_filter", "discovery_playlist")
+        assertEquals(keys, changes.keys().asSequence().toSet())
         val after = api.saveSettings(changes)
         assertEquals(edited, after.values)
-        assertEquals(setOf("genre_min_weight", "concert_cities", "score_min"), after.overridden)
+        assertEquals(keys, after.overridden)
+        try {
+            api.saveSettings(JSONObject().put("notify_filter", "loud")); throw AssertionError("accepted loud")
+        } catch (e: ApiException) {
+            assertEquals(400, e.status)
+        }
         assertEquals(before.defaults, after.defaults)
         try {
             api.saveSettings(JSONObject().put("genre_min_weight", 500)); throw AssertionError("accepted 500")
