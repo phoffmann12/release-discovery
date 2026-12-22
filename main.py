@@ -1147,6 +1147,9 @@ PLAYLIST_DAYS = 90        # Discovery concerts this far ahead feed the playlist
 PLAYLIST_TRACKS = 2       # per artist; 50 artists fill Spotify's 100-item replace
 SPOTIFY_LOOKUPS = 60      # searches per cycle at most; the rest waits for the next one
 SPOTIFY_TTL_DAYS = 30
+# A fixed market: market=from_token would need the user-read-private scope, which the
+# token does not have (403 "Insufficient client scope"). The concerts are German anyway.
+SPOTIFY_MARKET = "DE"
 
 
 def spotify_pick(tracks, name, known_id=""):
@@ -1177,7 +1180,7 @@ def spotify_pick(tracks, name, known_id=""):
 
 def spotify_lookup(sp, name, known_id=""):
     res = sp.search(q='artist:"%s"' % name.replace('"', " "), type="track", limit=10,
-                    market="from_token")
+                    market=SPOTIFY_MARKET)
     return spotify_pick(((res or {}).get("tracks") or {}).get("items") or [], name, known_id)
 
 
