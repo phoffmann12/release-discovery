@@ -190,7 +190,7 @@ private fun PushSection(vm: AppViewModel) {
 @Composable
 private fun PlaylistSection(p: Playlist) {
     val context = LocalContext.current
-    Section("Entdeckungs-Playlist") {
+    Section("Release-Playlist") {
         when {
             p.needsAuth -> Text(
                 "Spotify muss die Playlist einmal erlauben: in Portainer beim Container auf „Console“, " +
@@ -198,11 +198,11 @@ private fun PlaylistSection(p: Playlist) {
                 style = MaterialTheme.typography.bodyMedium,
             )
             p.url.isBlank() -> Text(
-                "Entsteht, sobald eine ähnliche Band in den nächsten 3 Monaten bei dir spielt.",
+                "Entsteht, sobald ein gefundenes Release auf Spotify erschienen ist.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             else -> {
-                Fact("Inhalt", "${p.tracks} Songs von ${p.artists} Bands")
+                Fact("Inhalt", "${p.tracks} Songs aus ${p.releases} Releases")
                 FilledTonalButton(onClick = {
                     try {
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(p.url)))

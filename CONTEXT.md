@@ -66,11 +66,12 @@ code, ADRs, and notifications. Don't drift to synonyms.
 - **Notification filter** — which new matches are announced (`NOTIFY_FILTER`,
   ADR-0014): `all`, `strong` (Known-artist matches plus Strong discoveries) or
   `favorites` (favorite matches only). The rest still lands in the Match list.
-- **Discovery playlist** — a private Spotify playlist the service keeps in step with
-  the Discovery Concerts of the next 90 days: two tracks per Similar artist
-  (ADR-0015). Needs the `playlist-modify-private` scope, i.e. one re-run of `auth`.
+- **Release playlist** — a private Spotify playlist the service keeps in step with
+  the Releases of the Match list that came out in the last 90 days: two tracks off
+  each one's album (ADR-0017, replacing ADR-0015's concert-based Discovery playlist).
+  Needs the `playlist-modify-private` scope, i.e. one re-run of `auth`.
 - **Hidden match** — a Match-list entry the user swiped away in the app. Still
-  recorded and deduped; left out of the list, the city counts and the Discovery
+  recorded and deduped; left out of the list, the city counts and the Release
   playlist.
 - **Seen set** — Releases and Concerts already notified, so we never notify the
   same one twice. A Concert's identity is the show (date + city + headliner), not

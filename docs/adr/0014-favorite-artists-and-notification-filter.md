@@ -37,7 +37,7 @@ than one similar to just one.
 
 ## Consequences
 - The filter changes what is *announced*, never what is *matched*. The Match list,
-  the city counts and the Discovery playlist see everything.
+  the city counts and the Release playlist see everything.
 - A match left out by the filter is marked seen. Switching the filter back to `all`
   later does not replay it; it stays in the Match list.
 - Settings gained a `choice` kind (one of a fixed list of words).

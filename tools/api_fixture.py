@@ -40,7 +40,10 @@ m.spotify_lookup = lambda sp, name, known="": (known or "sp-" + m.normalize(name
                                                [f"spotify:track:{m.normalize(name)}-{i}" for i in (1, 2)])
 m.token_scopes = lambda: {m.PLAYLIST_SCOPE}
 PLAYLIST = []
-m.playlist_write = lambda sp, pid, uris: PLAYLIST.append(uris) or "pl1"
+m.playlist_write = lambda sp, pid, uris, rename=False: PLAYLIST.append(uris) or "pl1"
+# ADR-0017: every Release is on Spotify, two tracks each
+m.release_album = lambda sp, band, title: ("alb-" + m.normalize(title),
+                                           [f"spotify:track:{m.normalize(title)}-{i}" for i in (1, 2)])
 m.notify = lambda *a, **k: True
 real_sleep, m.time.sleep = time.sleep, lambda s: None
 
@@ -69,7 +72,10 @@ shows += [show(2, "2099-02-10", "Palladium", "Slayer"),
           show(7, (datetime.date.today() + datetime.timedelta(days=10)).isoformat(), "Gloria", "Megadeth")]
 releases += [release(2, "Ghost", "Skeletá Live", "Live album", "Heavy/Doom Metal", "February 14th, 2099"),
              release(3, "Tribulation", "Hamartia II", "EP", "Gothic Metal", "March 1st, 2099"),
-             release(4, "Obscure Kvlt", "Demo MMXCIX", "Demo", "Raw Black Metal", "January 20th, 2099")]
+             release(4, "Obscure Kvlt", "Demo MMXCIX", "Demo", "Raw Black Metal", "January 20th, 2099"),
+             # out five days ago: the only one old enough for the Release playlist
+             release(5, "Metallica", "Lux Aeterna", "Single", "Heavy Metal",
+                     (lambda d: f"{d:%B} {d.day}, {d.year}")(datetime.date.today() - datetime.timedelta(days=5)))]
 m.cycle(con)
 
 

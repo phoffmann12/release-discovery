@@ -128,7 +128,7 @@ private fun groupOf(item: MatchItem, byDate: Boolean, today: LocalDate): String 
     }
 }
 
-/** The Funde tab's top-bar actions: search, the hidden matches, the Discovery playlist. */
+/** The Funde tab's top-bar actions: search, the hidden matches, the Release playlist. */
 @Composable
 fun MatchesActions(vm: AppViewModel) {
     val context = LocalContext.current
@@ -142,7 +142,7 @@ fun MatchesActions(vm: AppViewModel) {
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             val playlist = vm.status?.playlist
             if (playlist != null && playlist.url.isNotBlank()) DropdownMenuItem(
-                text = { Text("Entdeckungs-Playlist öffnen") },
+                text = { Text("Release-Playlist öffnen") },
                 leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
                 onClick = { menu = false; open(context, playlist.url) },
             )

@@ -33,8 +33,8 @@ services:
       CONCERT_LOOKAHEAD_DAYS: ${CONCERT_LOOKAHEAD_DAYS:-180}
       # Which new matches are announced (ADR-0014): all | strong | favorites.
       NOTIFY_FILTER: ${NOTIFY_FILTER:-all}
-      # Spotify Discovery playlist (ADR-0015); needs one more `python main.py auth`.
-      DISCOVERY_PLAYLIST: ${DISCOVERY_PLAYLIST:-true}
+      # Spotify Release playlist (ADR-0017); needs one more `python main.py auth`.
+      RELEASE_PLAYLIST: ${RELEASE_PLAYLIST:-true}
       # Companion app API (ADR-0011): off unless API_TOKEN is set in the stack's env vars.
       API_TOKEN: ${API_TOKEN:-}
     ports:

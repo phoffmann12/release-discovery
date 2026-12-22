@@ -24,8 +24,8 @@ from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from spotipy.cache_handler import CacheFileHandler
 
 SCOPES = "user-top-read user-library-read playlist-read-private playlist-read-collaborative"
-# ADR-0015: the Discovery playlist writes to a private playlist. `auth` asks for it; a token
-# granted before that keeps working for everything else and the playlist waits for re-auth.
+# ADR-0015/0017: the Release playlist writes to a private playlist. `auth` asks for it; a
+# token granted before that keeps working for everything else and the playlist waits.
 PLAYLIST_SCOPE = "playlist-modify-private"
 
 
@@ -76,7 +76,7 @@ SETTINGS = {
     "consensus": ("int", 1, 50),
     "consensus_score_min": ("float", 0, 1),
     "notify_filter": ("choice",) + NOTIFY_FILTERS,
-    "discovery_playlist": ("bool",),
+    "release_playlist": ("bool",),
 }
 
 
@@ -154,7 +154,7 @@ class Cfg:
         self.notify_filter = (e("NOTIFY_FILTER", "") or "all").strip().lower()
         if self.notify_filter not in NOTIFY_FILTERS:
             self.notify_filter = "all"
-        self.discovery_playlist = _env_bool(e("DISCOVERY_PLAYLIST", "") or "true")
+        self.release_playlist = _env_bool(e("RELEASE_PLAYLIST", "") or "true")
         self.concert_cities = [c.strip() for c in e("CONCERT_CITIES", "").split(",") if c.strip()]
         self.concert_lookahead = int(e("CONCERT_LOOKAHEAD_DAYS", "180"))
         self.concert_max_pages = int(e("CONCERT_MAX_PAGES", "120"))
@@ -988,9 +988,12 @@ def db(path=None):
             con.execute("ALTER TABLE items ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
-    # ADR-0015: Spotify artist id per artist key, and the tracks the Discovery playlist
-    # takes from it (NULL: not looked up yet; "[]": looked up, nothing found).
+    # ADR-0015: Spotify artist id per artist key (tracks NULL: not looked up yet; the two
+    # track URIs found with it are kept, but no longer feed a playlist since ADR-0017).
     con.execute("CREATE TABLE IF NOT EXISTS spotify(nn TEXT PRIMARY KEY, id TEXT, tracks TEXT, ts TEXT)")
+    # ADR-0017: per Release (item id) its Spotify album and the tracks the playlist takes
+    # from it ("[]": not on Spotify, at least not yet).
+    con.execute("CREATE TABLE IF NOT EXISTS spotify_albums(item TEXT PRIMARY KEY, album TEXT, tracks TEXT, ts TEXT)")
     # Search in the Match list: normalized title + artists + venue/city/album, so "kreator"
     # finds a support act and "koln" finds "Köln".
     con.create_function("rd_text", 2, search_text, deterministic=True)
@@ -1138,14 +1141,19 @@ def _announce(con, kind, match_kind, x, artists, favorites, title, body, tags):
 
 
 # ------------------------------------------------------------- spotify sync
-# ADR-0015. Spotify ids for Discovery artists (the app links to them) and the Discovery
-# playlist. Spotify's February 2026 API removed artist top tracks and popularity, so a
-# track search for the artist (relevance order, at most 10 results) stands in: the first
-# of the artist's own tracks in it are close to their best known ones.
-PLAYLIST_NAME = "Release Discovery · Entdeckungen live"
-PLAYLIST_DAYS = 90        # Discovery concerts this far ahead feed the playlist
-PLAYLIST_TRACKS = 2       # per artist; 50 artists fill Spotify's 100-item replace
-SPOTIFY_LOOKUPS = 60      # searches per cycle at most; the rest waits for the next one
+# ADR-0015, ADR-0017. Spotify ids for Discovery artists (the app links to them), and the
+# Release playlist: two tracks of every matched Release out in the last 90 days, taken
+# from the album itself. Spotify's February 2026 API has no top tracks and no
+# popularity; album search, Get Album Tracks and Change Playlist Details remain.
+PLAYLIST_NAME = "Release Discovery · Neue Releases"
+PLAYLIST_DESCRIPTION = ("Je zwei Songs aus den neuen Releases deiner Bands und deiner "
+                        "Entdeckungen der letzten 3 Monate. Wird automatisch aktualisiert.")
+PLAYLIST_DAYS = 90        # Releases out this many days ago at most feed the playlist
+PLAYLIST_TRACKS = 2       # per Release; 50 Releases fill Spotify's 100-item replace
+INTRO_MS = 90_000         # shorter album tracks are intros/interludes, skipped if possible
+SPOTIFY_LOOKUPS = 60      # artist searches per cycle at most; the rest waits
+ALBUM_LOOKUPS = 30        # album searches per cycle at most
+ALBUM_RETRY_HOURS = 48    # a Release not (yet) on Spotify is searched again after this
 SPOTIFY_TTL_DAYS = 30
 # A fixed market: market=from_token would need the user-read-private scope, which the
 # token does not have (403 "Insufficient client scope"). The concerts are German anyway.
@@ -1184,6 +1192,58 @@ def spotify_lookup(sp, name, known_id=""):
     return spotify_pick(((res or {}).get("tracks") or {}).get("items") or [], name, known_id)
 
 
+def album_pick(albums, band, title):
+    """The Spotify album of a Release from an album search: by the band (normalized
+    name), titled the same — or the same plus an edition suffix ("… (Deluxe)")."""
+    bkey, tkey = normalize(band), normalize(title)
+    if not bkey or not tkey:
+        return None
+    best = None
+    for a in albums:
+        if not a or not any(normalize(x.get("name")) == bkey for x in a.get("artists") or []):
+            continue
+        name = normalize(a.get("name"))
+        if name == tkey:
+            return a
+        if best is None and name.startswith(tkey):
+            best = a
+    return best
+
+
+def album_tracks_pick(tracks, n=PLAYLIST_TRACKS):
+    """n track URIs off an album in running order, skipping intros where it has enough
+    full-length tracks."""
+    tracks = sorted((t for t in tracks if t and t.get("uri")),
+                    key=lambda t: (t.get("disc_number") or 1, t.get("track_number") or 0))
+    full = [t for t in tracks if (t.get("duration_ms") or 0) >= INTRO_MS]
+    return [t["uri"] for t in (full if len(full) >= min(n, len(tracks)) else tracks)[:n]]
+
+
+def release_album(sp, band, title):
+    """(album id, track URIs) of a Release on Spotify, or ("", []) when it isn't there."""
+    q = 'album:"%s" artist:"%s"' % (title.replace('"', " "), band.replace('"', " "))
+    res = sp.search(q=q, type="album", limit=10, market=SPOTIFY_MARKET)
+    album = album_pick(((res or {}).get("albums") or {}).get("items") or [], band, title)
+    if not album:
+        return "", []
+    items = (sp.album_tracks(album["id"], limit=50, market=SPOTIFY_MARKET) or {}).get("items") or []
+    return album["id"], album_tracks_pick(items)
+
+
+def block_sets(con):
+    """(blocked artist keys, artist keys that still match) — for taken_by_block."""
+    blocked = {nn for nn, o in get_overrides(con).items() if o["mode"] == "block"}
+    live = (norm_set(kv_get(con, "taste") or []) | set(kv_get(con, "similar") or {})) - blocked
+    return blocked, live
+
+
+def taken_by_block(names, blocked, live):
+    """ADR-0016: a Block override took this match away — one of its artists is blocked
+    and none of the others still matches."""
+    keys = {artist_key(n) for n in names}
+    return bool(keys & blocked) and not keys & live
+
+
 def discovery_artists(con, similar, days):
     """{artist key: name}: the Similar artist each Discovery concert of the next `days`
     days matched on, soonest first. Hidden matches don't count."""
@@ -1199,20 +1259,38 @@ def discovery_artists(con, similar, days):
     return out
 
 
-def playlist_write(sp, pid, uris):
+def playlist_releases(con):
+    """[(item id, band, album)]: the Releases for the playlist, newest first — out within
+    the last PLAYLIST_DAYS days, neither hidden nor taken away by a block."""
+    today = datetime.date.today()
+    blocked, live = block_sets(con)
+    out = []
+    for iid, data in con.execute(
+            "SELECT id, data FROM items WHERE kind='release' AND hidden=0 AND date>=? AND date<=? "
+            "ORDER BY date DESC, ts DESC",
+            ((today - datetime.timedelta(days=PLAYLIST_DAYS)).isoformat(), today.isoformat())):
+        d = json.loads(data)
+        bands = item_artists(d)
+        if bands and d.get("album") and not taken_by_block(bands, blocked, live):
+            out.append((iid, bands[0], d["album"]))
+    return out
+
+
+def playlist_write(sp, pid, uris, rename=False):
     """Replace the playlist's items; create the playlist first when there is none (any
-    more). Returns its id. Endpoints as of Spotify's February 2026 API."""
+    more). `rename` brings an older playlist's name and description up to date.
+    Returns its id. Endpoints as of Spotify's February 2026 API."""
+    details = {"name": PLAYLIST_NAME, "description": PLAYLIST_DESCRIPTION}
     if pid:
         try:
+            if rename:
+                sp._put(f"playlists/{pid}", payload=details)
             sp._put(f"playlists/{pid}/items", payload={"uris": uris})
             return pid
         except spotipy.SpotifyException as ex:
             if ex.http_status != 404:
                 raise
-    pl = sp._post("me/playlists", payload={
-        "name": PLAYLIST_NAME, "public": False,
-        "description": f"Songs von Bands, die deinen ähneln und in den nächsten {PLAYLIST_DAYS} "
-                       "Tagen in deiner Nähe spielen. Wird automatisch aktualisiert."})
+    pl = sp._post("me/playlists", payload=dict(details, public=False))
     sp._put(f"playlists/{pl['id']}/items", payload={"uris": uris})
     return pl["id"]
 
@@ -1236,10 +1314,8 @@ def sync_spotify(con, similar):
 
 
 def _sync_spotify(con, sp, similar):
-    playlist = discovery_artists(con, similar, PLAYLIST_DAYS)
-    targets = dict(playlist)
-    for nn, name in discovery_artists(con, similar, CFG.concert_lookahead).items():
-        targets.setdefault(nn, name)
+    # Artist ids: the app opens Discovery artists on Spotify
+    targets = discovery_artists(con, similar, CFG.concert_lookahead)
     since = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
     for (data,) in con.execute("SELECT data FROM items WHERE kind='release' AND match='discovery' "
                                "AND date>=?", (since,)):
@@ -1262,27 +1338,45 @@ def _sync_spotify(con, sp, similar):
     if looked:
         log(f"spotify: looked up {looked} discovery artists")
 
-    if not CFG.discovery_playlist:
+    # The Release playlist (ADR-0017)
+    if not CFG.release_playlist:
         return
     state = kv_get(con, "playlist") or {}
     if PLAYLIST_SCOPE not in token_scopes():
         if not state.get("needs_auth"):
-            log("spotify: Discovery playlist needs a Spotify re-auth (python main.py auth)")
+            log("spotify: the Release playlist needs a Spotify re-auth (python main.py auth)")
         kv_set(con, "playlist", dict(state, needs_auth=True))
         return
-    tracks = {nn: json.loads(t) for nn, t in con.execute(
-        "SELECT nn, tracks FROM spotify WHERE tracks IS NOT NULL")}
-    per_artist = [tracks.get(nn) for nn in playlist if tracks.get(nn)]
-    uris = [u for t in per_artist for u in t][:100]
-    if state.get("id") and state.get("uris") == uris and not state.get("needs_auth"):
+    releases = playlist_releases(con)
+    albums = {iid: (tracks, ts) for iid, tracks, ts
+              in con.execute("SELECT item, tracks, ts FROM spotify_albums")}
+    looked = 0
+    for iid, band, title in releases:
+        tracks, ts = albums.get(iid, (None, ""))
+        if tracks is not None and (tracks != "[]" or _age_hours(ts) < ALBUM_RETRY_HOURS):
+            continue
+        if looked == ALBUM_LOOKUPS:
+            break
+        looked += 1
+        album, uris = release_album(sp, band, title)
+        con.execute("INSERT OR REPLACE INTO spotify_albums(item, album, tracks, ts) VALUES(?, ?, ?, ?)",
+                    (iid, album, json.dumps(uris), now_iso()))
+        albums[iid] = (json.dumps(uris), now_iso())
+    if looked:
+        log(f"spotify: looked up {looked} releases")
+    per_release = [json.loads(albums[iid][0]) for iid, _, _ in releases
+                   if iid in albums and albums[iid][0] not in (None, "[]")]
+    uris = [u for t in per_release for u in t][:100]
+    rename = state.get("source") != "releases"   # a playlist made for concerts (ADR-0015)
+    if state.get("id") and not rename and state.get("uris") == uris and not state.get("needs_auth"):
         return
     if not state.get("id") and not uris:
         return   # no empty playlist in the user's library before there is anything to play
-    pid = playlist_write(sp, state.get("id"), uris)
+    pid = playlist_write(sp, state.get("id"), uris, rename=rename and bool(state.get("id")))
     kv_set(con, "playlist", {"id": pid, "url": f"https://open.spotify.com/playlist/{pid}",
-                             "uris": uris, "artists": len(per_artist), "ts": now_iso(),
-                             "needs_auth": False})
-    log(f"spotify: Discovery playlist now {len(uris)} tracks from {len(per_artist)} artists")
+                             "uris": uris, "releases": len(per_release), "source": "releases",
+                             "ts": now_iso(), "needs_auth": False})
+    log(f"spotify: Release playlist now {len(uris)} tracks from {len(per_release)} releases")
 
 
 # --------------------------------------------------------------------- cycle
@@ -1804,6 +1898,29 @@ def selftest():
     assert spotify_pick(found, "Ghost") == ("g", ["u1", "u4"]), spotify_pick(found, "Ghost")
     assert spotify_pick(found, "Ghost", known_id="g2") == ("g2", ["u3"])
     assert spotify_pick(found, "Nobody") == ("", [])
+
+    # ADR-0017: a Release's album on Spotify, and two tracks off it.
+    def alb(i, name, *artists):
+        return {"id": i, "name": name, "artists": [{"name": n} for n in artists]}
+    albums = [alb("a0", "Stricken", "Someone Else"),               # same title, other band
+              alb("a1", "Stricken (Deluxe Edition)", "Skagos"),
+              alb("a2", "Stricken", "Skagos"),
+              alb("a3", "Strickenland", "Skagos")]
+    assert album_pick(albums, "Skagos", "Stricken")["id"] == "a2"           # exact beats edition
+    assert album_pick(albums[:2], "Skagos", "Stricken")["id"] == "a1"       # edition suffix ok
+    assert album_pick(albums, "Mortal", "Stricken") is None
+    assert album_pick(albums, "Skagos", "") is None
+    def at(uri, no, ms, disc=1):
+        return {"uri": uri, "track_number": no, "duration_ms": ms, "disc_number": disc}
+    assert album_tracks_pick([at("t3", 3, 300_000), at("t1", 1, 40_000), at("t2", 2, 250_000)]) == ["t2", "t3"]
+    assert album_tracks_pick([at("s1", 1, 60_000)]) == ["s1"]               # a short single still counts
+    assert album_tracks_pick([at("i", 1, 30_000), at("x", 2, 200_000)]) == ["i", "x"]   # too few full ones
+    assert album_tracks_pick([at("d2", 1, 200_000, 2), at("d1", 5, 200_000)]) == ["d1", "d2"]
+
+    # ADR-0016: a block takes a match away only when nothing else on it still matches.
+    assert taken_by_block(["Broilers"], {"broilers"}, {"slime"})
+    assert not taken_by_block(["Feine Sahne Fischfilet", "Dritte Wahl"], {"feinesahnefischfilet"}, {"drittewahl"})
+    assert not taken_by_block(["Ghost"], {"broilers"}, set())
 
     # Search text and hidden column on a fresh DB.
     c = db(":memory:")

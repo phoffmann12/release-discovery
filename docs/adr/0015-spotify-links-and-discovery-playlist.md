@@ -1,7 +1,8 @@
 # ADR-0015: Spotify links and the Discovery playlist
 
 ## Status
-Accepted (2026-12-21).
+Accepted (2026-12-21). The Discovery playlist part is superseded by ADR-0017 (a playlist
+of new Releases instead); the Spotify artist links stand.
 
 ## Context
 A Discovery Concert names a band the user doesn't know yet, and the first question

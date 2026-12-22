@@ -63,8 +63,8 @@ data class MatchFilter(
     }
 }
 
-/** The Discovery playlist on Spotify; [needsAuth]: the service must be re-authorized first. */
-data class Playlist(val enabled: Boolean, val url: String, val tracks: Int, val artists: Int, val needsAuth: Boolean)
+/** The Release playlist on Spotify (ADR-0017); [needsAuth]: the service must be re-authorized first. */
+data class Playlist(val enabled: Boolean, val url: String, val tracks: Int, val releases: Int, val needsAuth: Boolean)
 
 data class Status(
     /** The service's clock — cursors are compared against its timestamps, not the phone's. */
@@ -94,7 +94,7 @@ data class SettingsValues(
     val genreLookalike: List<String>, val genreMinWeight: Int,
     val scoreMin: Double, val consensus: Int, val consensusScoreMin: Double,
     /** "all", "strong" or "favorites": which new matches are announced. */
-    val notifyFilter: String, val discoveryPlaylist: Boolean,
+    val notifyFilter: String, val releasePlaylist: Boolean,
 ) {
     private fun asMap(): Map<String, Any> = mapOf(
         "releases_enabled" to releasesEnabled, "lead_days" to leadDays,
@@ -102,7 +102,7 @@ data class SettingsValues(
         "genre_filter" to genreFilter, "genre_allow" to genreAllow, "genre_block" to genreBlock,
         "genre_lookalike" to genreLookalike, "genre_min_weight" to genreMinWeight,
         "score_min" to scoreMin, "consensus" to consensus, "consensus_score_min" to consensusScoreMin,
-        "notify_filter" to notifyFilter, "discovery_playlist" to discoveryPlaylist,
+        "notify_filter" to notifyFilter, "release_playlist" to releasePlaylist,
     )
 
     /** Only what differs from [saved] — the service keeps env defaults for everything else. */
@@ -121,7 +121,7 @@ data class SettingsValues(
             o.getJSONArray("genre_block").strings(), o.getJSONArray("genre_lookalike").strings(),
             o.getInt("genre_min_weight"), o.getDouble("score_min"), o.getInt("consensus"),
             o.getDouble("consensus_score_min"),
-            o.optString("notify_filter", "all"), o.optBoolean("discovery_playlist", true),
+            o.optString("notify_filter", "all"), o.optBoolean("release_playlist", true),
         )
     }
 }
@@ -176,7 +176,7 @@ class Api(baseUrl: String, private val token: String) {
             o.str("last_log"), o.getBoolean("releases_enabled"), o.getJSONArray("concert_cities").strings(),
             o.getBoolean("genre_filter"), c.keys().asSequence().associateWith { c.getInt(it) },
             o.optJSONObject("playlist")?.let {
-                Playlist(it.optBoolean("enabled"), it.str("url"), it.optInt("tracks"), it.optInt("artists"), it.optBoolean("needs_auth"))
+                Playlist(it.optBoolean("enabled"), it.str("url"), it.optInt("tracks"), it.optInt("releases"), it.optBoolean("needs_auth"))
             },
             o.str("spotify_error"),
         )

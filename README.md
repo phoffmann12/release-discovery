@@ -155,15 +155,16 @@ python main.py similar "Ghost"                          # ListenBrainz similar a
   `strong` (your bands plus discoveries similar to 3+ of them) or `favorites`. The
   others are still recorded and show up in the app. It can also be changed in the app
   under *Filter → Was gemeldet wird*.
-- **Discovery playlist** (`DISCOVERY_PLAYLIST`, on by default; ADR-0015): a private
-  Spotify playlist, "Release Discovery · Entdeckungen live". It holds two songs of every
-  similar band with a concert near you in the next 90 days and is kept up to date
-  every cycle. Writing playlists needs one more permission: run `python main.py auth`
-  once more in the container console (as in step 3). Until then everything else runs
-  as before and the app's *Status* tab says the playlist is waiting.
-- Spotify removed "artist top tracks" from its API in February 2026. The service
-  therefore takes the first songs of the band from a Spotify search, which is close
-  to, but not exactly, their most popular ones.
+- **Release playlist** (`RELEASE_PLAYLIST`, on by default; ADR-0017): a private
+  Spotify playlist, "Release Discovery · Neue Releases". It holds two songs off every
+  matched release (your bands and discoveries) that came out in the last 90 days,
+  newest first, and is kept up to date every cycle. Intros under 90 seconds are skipped.
+  An upcoming release joins once it is out and on Spotify; underground releases that
+  never reach Spotify are left out. Writing playlists needs one more permission: run
+  `python main.py auth` once more in the container console (as in step 3). Until then
+  everything else runs as before and the app's *Status* tab says the playlist is waiting.
+- The app's "auf Spotify" links open a band's Spotify page. For discoveries the
+  service finds the band with a Spotify search (ADR-0015).
 
 ## Companion app (optional)
 

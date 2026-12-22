@@ -81,10 +81,11 @@ def status(m, con, q, body):
             "last_log": m.LOG[-1] if m.LOG else "",
             "releases_enabled": m.CFG.releases_enabled, "concert_cities": m.CFG.concert_cities,
             "genre_filter": m.CFG.genre_filter, "counts": counts,
-            # ADR-0015: the Discovery playlist; needs_auth until Spotify is re-authorized
-            "playlist": {"enabled": m.CFG.discovery_playlist, "url": pl.get("url", ""),
-                         "tracks": len(pl.get("uris") or []), "artists": pl.get("artists", 0),
-                         "needs_auth": bool(pl.get("needs_auth")) and m.CFG.discovery_playlist},
+            # ADR-0017: the Release playlist; needs_auth until Spotify is re-authorized.
+            # A playlist still holding concert tracks (ADR-0015) reports no releases.
+            "playlist": {"enabled": m.CFG.release_playlist, "url": pl.get("url", ""),
+                         "tracks": len(pl.get("uris") or []), "releases": pl.get("releases", 0),
+                         "needs_auth": bool(pl.get("needs_auth")) and m.CFG.release_playlist},
             "spotify_error": m.kv_get(con, "spotify_error") or ""}
 
 
@@ -97,15 +98,14 @@ def _sql_functions(m, con):
                       artists is blocked and none of the others still matches. Computed on
                       read, so lifting the block brings the match straight back."""
     favs = m.norm_set(m.kv_get(con, "favorites") or [])
-    blocked = {nn for nn, o in m.get_overrides(con).items() if o["mode"] == "block"}
-    live = (m.norm_set(m.kv_get(con, "taste") or []) | set(m.kv_get(con, "similar") or {})) - blocked
+    blocked, live = m.block_sets(con)
 
-    def keys(data):
-        return {m.artist_key(a) for a in m.item_artists(json.loads(data or "{}"))}
+    def artists(data):
+        return m.item_artists(json.loads(data or "{}"))
 
-    con.create_function("rd_fav", 1, lambda data: int(bool(keys(data) & favs)))
-    con.create_function("rd_blocked", 1, lambda data: int(bool(
-        blocked and (k := keys(data)) & blocked and not k & live)))
+    con.create_function("rd_fav", 1, lambda data: int(bool(m.norm_set(artists(data)) & favs)))
+    con.create_function("rd_blocked", 1, lambda data: int(
+        bool(blocked) and m.taken_by_block(artists(data), blocked, live)))
     return favs
 
 

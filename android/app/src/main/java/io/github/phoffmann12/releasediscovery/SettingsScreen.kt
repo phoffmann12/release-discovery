@@ -106,10 +106,10 @@ fun SettingsScreen(vm: AppViewModel) {
             }
             Section("Spotify") {
                 SwitchRow(
-                    "Entdeckungs-Playlist",
-                    "Je zwei Songs der ähnlichen Bands, die in den nächsten 3 Monaten bei dir spielen.",
-                    d.discoveryPlaylist,
-                ) { edit { copy(discoveryPlaylist = it) } }
+                    "Release-Playlist",
+                    "Je zwei Songs aus den neuen Releases der letzten 3 Monate – deiner Bands und deiner Entdeckungen.",
+                    d.releasePlaylist,
+                ) { edit { copy(releasePlaylist = it) } }
             }
             if (!vm.settingsDirty && vm.settings?.overridden?.isNotEmpty() == true) {
                 TextButton(onClick = { vm.resetSettings() }, Modifier.fillMaxWidth(), enabled = !vm.settingsBusy) {

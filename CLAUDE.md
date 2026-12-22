@@ -71,8 +71,9 @@ both together.
    `run_concerts` (Eventim's undocumented search API, per city). Each matches against the
    taste and similar sets, records matches in `items`, and announces those not in `seen`
    through `_announce`, which applies `NOTIFY_FILTER` (ADR-0014).
-3. `sync_spotify` (ADR-0015) — Spotify ids + two tracks per Discovery artist (one track
-   search each, cached in `spotify`), then the Discovery playlist. Never raises.
+3. `sync_spotify` — Spotify ids for Discovery artists (one track search each, cached in
+   `spotify`, ADR-0015), then the Release playlist: an album search + its tracks per
+   Release of the last 90 days, cached in `spotify_albums` (ADR-0017). Never raises.
 
 Things that are easy to break:
 
@@ -114,7 +115,8 @@ or similar sets) inclusion in `Cfg.taste_sig`.
 Autocommit + WAL because the API threads and the cycle share the file. Tables: `seen`
 (dedup; a concert's identity is date + city + headliner, not the Eventim product id),
 `kv`, `mb`, `lb_similar`, `items` (the Match list; `hidden` = swiped away in the app),
-`overrides`, `artists`, `spotify` (artist id + playlist tracks per artist key). Schema
+`overrides`, `artists`, `spotify` (Spotify artist id per artist key), `spotify_albums`
+(Spotify album + playlist tracks per Release). Schema
 changes are done as in-place `ALTER` migrations inside `db()`.
 
 ### Companion API (`api.py`, ADR-0011)
