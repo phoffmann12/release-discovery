@@ -1014,6 +1014,12 @@ def parse_event(prod):
             return None
         city = (loc.get("city") or "").strip()
         date = (le.get("startDate") or "")[:10]  # YYYY-MM-DD
+        # The full start (with time and offset) is what the app's calendar entry uses;
+        # Eventim gives "…T00:00:00…" when it has no time, which means unknown.
+        start = (le.get("startDate") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?([+-]\d\d:\d\d|Z)?", start) \
+                or start[11:16] == "00:00":
+            start = ""
         # Identity is the SHOW, not the ticket product: Eventim sells one gig as several
         # productIds (GA / VIP / lineup variants), so dedup/seen key on date+city+headliner,
         # not productId — otherwise one concert fires N near-identical pushes. Normalized so
@@ -1029,6 +1035,7 @@ def parse_event(prod):
             "city": city,
             "venue": (loc.get("name") or "").strip(),
             "date": date,
+            "start": start,
             "url": url,
         }
     except Exception:
@@ -1212,10 +1219,17 @@ def record_item(con, kind, match_kind, x, notified):
     else:
         iid, title, date, url = x["id"], _concert_title(x), x.get("date", ""), x["url"]
         data = {k: x.get(k) for k in ("acts", "title", "city", "venue")}
+        if x.get("start"):
+            data["start"] = x["start"]
     data["sources"] = x.get("sources", [])
     con.execute("INSERT OR IGNORE INTO items(id, kind, match, title, date, url, notified, data, ts) "
                 "VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)",
                 (iid, kind, match_kind, title, date, url, json.dumps(data), now_iso()))
+    if data.get("start"):
+        # Concerts are re-recorded every scan: fill in the start time for items recorded
+        # before it was kept, and follow a show moved to another hour.
+        con.execute("UPDATE items SET data=json_set(data, '$.start', ?) "
+                    "WHERE id=? AND json_extract(data, '$.start') IS NOT ?", (data["start"], iid, data["start"]))
     if notified:
         con.execute("UPDATE items SET notified=1, notified_at=? WHERE id=? AND notified=0",
                     (now_iso(), iid))
@@ -2206,6 +2220,16 @@ def selftest():
     assert ev["id"] == "eventim:2026-08-01|dortmund|metallica", ev["id"]
     assert ev["acts"] == ["Metallica", "Pantera"]
     assert ev["city"] == "Dortmund" and ev["venue"] == "Westfalenhallen" and ev["date"] == "2026-08-01"
+    assert ev["start"] == "2026-08-01T20:00:00+02:00"
+    midnight = {"productId": 1, "link": "x", "attractions": [{"name": "A"}], "typeAttributes": {
+        "liveEntertainment": {"startDate": "2026-08-01T00:00:00+02:00", "location": {}}}}
+    assert parse_event(midnight)["start"] == "", "midnight means Eventim has no time"
+    sc = db(":memory:")
+    record_item(sc, "concert", "known", dict(ev, start=""), False)      # recorded before starts were kept
+    record_item(sc, "concert", "known", ev, False)
+    assert json.loads(sc.execute("SELECT data FROM items").fetchone()[0])["start"] == ev["start"]
+    record_item(sc, "concert", "known", dict(ev, start="2026-08-01T19:00:00+02:00"), False)   # moved
+    assert json.loads(sc.execute("SELECT data FROM items").fetchone()[0])["start"].startswith("2026-08-01T19")
     assert parse_event({"name": "no id"}) is None          # missing productId/link -> dropped
     assert _concert_title(ev) == "Metallica live in Dortmund"
     # Same show sold as two ticket products (different productId, different lineup depth)

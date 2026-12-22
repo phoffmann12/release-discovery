@@ -56,7 +56,7 @@ real_sleep, m.time.sleep = time.sleep, lambda s: None
 
 def show(i, date, venue, *acts, city="Köln"):
     return {"id": f"eventim:{i}", "acts": list(acts), "title": acts[0], "city": city, "venue": venue,
-            "date": date, "url": "https://www.eventim.de/"}
+            "date": date, "start": f"{date}T20:00:00+01:00" if i == 1 else "", "url": "https://www.eventim.de/"}
 
 
 def release(i, band, album, kind, genre, date):

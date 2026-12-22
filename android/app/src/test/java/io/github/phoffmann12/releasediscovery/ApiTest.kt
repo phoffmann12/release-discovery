@@ -37,6 +37,8 @@ class ApiTest {
         assertEquals(listOf("Metallica"), slayer.sources)
         assertEquals("Köln", slayer.city)
         assertEquals("2099-02-10", slayer.date)
+        assertEquals("", slayer.start)
+        assertEquals(20, matches.single { it.artists == listOf("Metallica") }.startTime?.hour)
         assertEquals(listOf("Ghost", "Tribulation"), matches.single { it.venue == "Lanxess Arena" }.artists)
         val dortmund = api.matches(MatchFilter(kind = "concert", city = "Dortmund"), 0)
         assertEquals(listOf(listOf("Megadeth")), dortmund.map { it.artists })

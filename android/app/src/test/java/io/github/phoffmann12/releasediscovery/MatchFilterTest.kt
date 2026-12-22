@@ -41,4 +41,15 @@ class MatchFilterTest {
         assertEquals("5 neue Konzerte", bundleTitle(List(5) { item("concert") }))
         assertEquals("3 neue Releases, 1 neues Konzert", bundleTitle(List(3) { item("release") } + item("concert")))
     }
+
+    @Test fun calendarEntryIsTheConcertEvening() {
+        fun show(start: String) = MatchItem("x", "concert", "known", "t", "2027-02-02", "", true, "", "", listOf(),
+            "", "", "", "", listOf(), false, mapOf(), false, start)
+        val berlin = java.time.ZoneId.of("Europe/Berlin")
+        val at = { h: Int -> java.time.ZonedDateTime.of(2027, 2, 2, h, 0, 0, 0, berlin).toInstant().toEpochMilli() }
+        // the real start from Eventim, for three hours
+        assertEquals(at(18) to at(21), calendarSpan(show("2027-02-02T18:00:00+01:00"), berlin))
+        // no time known: 19–20 h on the day, never an all-day entry spilling into the next day
+        assertEquals(at(19) to at(20), calendarSpan(show(""), berlin))
+    }
 }

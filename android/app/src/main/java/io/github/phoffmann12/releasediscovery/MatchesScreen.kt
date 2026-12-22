@@ -69,7 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.time.LocalDate
 import java.time.OffsetDateTime
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -98,16 +98,16 @@ private const val STRONG_SOURCES = 3
 /** The time-window chips: days ahead → label. */
 private val WINDOWS = listOf(30 to "30 Tage", 90 to "3 Monate")
 
-/** Hands a concert to the phone's calendar app as an all-day event; the user confirms there. */
+/** Hands a concert to the phone's calendar app as a timed event on the concert day
+ *  ([calendarSpan]); the user confirms there. */
 private fun addToCalendar(context: Context, item: MatchItem): Boolean {
-    val start = day(item.date)?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli() ?: return false
+    val (begin, end) = calendarSpan(item, ZoneId.systemDefault()) ?: return false
     val intent = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
         .putExtra(CalendarContract.Events.TITLE, item.title)
         .putExtra(CalendarContract.Events.EVENT_LOCATION, listOf(item.venue, item.city).filter { it.isNotBlank() }.joinToString(", "))
         .putExtra(CalendarContract.Events.DESCRIPTION, item.url)
-        .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
-        .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
-        .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start + 24 * 3600 * 1000L)
+        .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+        .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
     return try {
         context.startActivity(intent); true
     } catch (e: ActivityNotFoundException) {
@@ -340,7 +340,8 @@ private fun MatchCard(item: MatchItem, vm: AppViewModel, modifier: Modifier = Mo
                 )
                 Text(item.title, style = MaterialTheme.typography.titleMedium)
                 val detail = if (item.isConcert) {
-                    listOf(item.venue, item.artists.drop(1).joinToString(", ").let { if (it.isEmpty()) "" else "mit $it" })
+                    listOf(item.startTime?.let { "%02d:%02d Uhr".format(it.hour, it.minute) } ?: "",
+                        item.venue, item.artists.drop(1).joinToString(", ").let { if (it.isEmpty()) "" else "mit $it" })
                 } else listOf(item.genre)
                 detail.filter { it.isNotBlank() }.joinToString(" · ").takeIf { it.isNotEmpty() }?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)

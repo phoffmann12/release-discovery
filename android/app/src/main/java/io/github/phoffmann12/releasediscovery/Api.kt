@@ -6,6 +6,9 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
 
 /** A non-2xx answer from the service; [message] is its own error text. */
 class ApiException(val status: Int, message: String) : Exception(message)
@@ -24,9 +27,32 @@ data class MatchItem(
     /** Spotify artist ids of [artists], where the service knows them. */
     val spotify: Map<String, String>,
     val hidden: Boolean,
+    /** A concert's start as Eventim gives it (ISO with offset); empty when Eventim has no time. */
+    val start: String = "",
 ) {
     val isConcert get() = kind == "concert"
     val isDiscovery get() = match == "discovery"
+
+    /** The start time of a concert, when Eventim knows it. */
+    val startTime: OffsetDateTime? get() = try { OffsetDateTime.parse(start) } catch (e: Exception) { null }
+}
+
+/** How long a concert entry in the calendar lasts: Eventim gives the start, never the end. */
+const val CONCERT_HOURS = 3L
+
+/** Without a start time the calendar entry is the evening of the concert day, 19–20 h. */
+const val FALLBACK_HOUR = 19
+
+/** A concert's calendar entry as epoch millis (begin, end): its real start for [CONCERT_HOURS],
+ *  else 19–20 h on its day in [zone]. Null when the date is unreadable. */
+fun calendarSpan(item: MatchItem, zone: ZoneId): Pair<Long, Long>? {
+    item.startTime?.let { s ->
+        val begin = s.toInstant().toEpochMilli()
+        return begin to begin + CONCERT_HOURS * 3600_000
+    }
+    val day = try { LocalDate.parse(item.date) } catch (e: Exception) { return null }
+    val begin = day.atTime(FALLBACK_HOUR, 0).atZone(zone).toInstant().toEpochMilli()
+    return begin to begin + 3600_000
 }
 
 /**
@@ -224,6 +250,7 @@ class Api(baseUrl: String, private val token: String) {
                 o.optJSONArray("sources").strings(), o.optBoolean("favorite"),
                 o.optJSONObject("spotify")?.let { s -> s.keys().asSequence().associateWith { s.getString(it) } } ?: emptyMap(),
                 o.optBoolean("hidden"),
+                o.str("start"),
             )
         }
     }
