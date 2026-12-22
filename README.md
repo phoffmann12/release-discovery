@@ -198,6 +198,13 @@ it all arrives once the phone is back. If that is enough for you, remove `NTFY_T
 from the stack and uninstall ntfy; keep both if you want pushes immediately and
 everywhere (you then get each one twice).
 
+**Many finds at once** (ADR-0019): when one scan finds 4 or more matches to announce —
+typically a Friday, when Spotify releases come out — ntfy gets one message listing
+them, and the app posts one notification ("6 neue Releases") instead of six.
+
+In the *Funde* tab, the *Konzerte* chip sorts by date (soonest first) on its own;
+switch *Nach Datum* off to see the newest finds first instead.
+
 Develop against canned data instead of the real service:
 
 ```bash
@@ -218,7 +225,9 @@ cd android && RD_TEST_URL=http://127.0.0.1:8787 nix-shell --run 'gradle testDebu
 - Tune discovery vs. noise via `SIMILAR_SCORE_MIN` / `SIMILAR_CONSENSUS` in `.env`.
 - **Releases from Spotify** (ADR-0018): Metal Archives lists metal only, so every
   cycle also checks 100 of your bands on Spotify for new albums, singles and EPs —
-  all of them every few days, your favorite artists daily. A band's first check
+  all of them every few days, your favorite artists daily. On Fridays, when most
+  releases come out, your favorite artists and the bands that released something in
+  the last year go first (ADR-0019). A band's first check
   only lists what it finds; after that, a release of the last 14 days is announced.
   Bands without MusicBrainz genre tags are left out, as for concerts. A release
   Metal Archives already brought in isn't listed twice.

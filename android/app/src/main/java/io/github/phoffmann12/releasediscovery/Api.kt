@@ -43,6 +43,17 @@ data class MatchFilter(
     val city: String = "", val within: Int = 0, val minSources: Int = 0,
     val query: String = "", val hidden: Boolean = false,
 ) {
+    /**
+     * Switch the kind chip to [to] ("" = both). Concerts are about what's coming, so
+     * switching to them sorts by date; switching away goes back to newest-found first.
+     */
+    fun withKind(to: String): MatchFilter = when {
+        to == kind -> this
+        to == "concert" -> copy(kind = to, upcoming = true)
+        kind == "concert" -> copy(kind = to, upcoming = false, within = 0)
+        else -> copy(kind = to)
+    }
+
     /** The chips, to remember between app starts; a search and the hidden list are left out. */
     fun toJson(): String = JSONObject()
         .put("kind", kind).put("match", match).put("upcoming", upcoming)

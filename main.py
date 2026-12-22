@@ -1034,10 +1034,13 @@ def db(path=None):
     # ADR-0015: Spotify artist id per artist key (tracks NULL: not looked up yet; the two
     # track URIs found with it are kept, but no longer feed a playlist since ADR-0017).
     con.execute("CREATE TABLE IF NOT EXISTS spotify(nn TEXT PRIMARY KEY, id TEXT, tracks TEXT, ts TEXT)")
-    try:   # ADR-0018: when the artist's releases were last checked (NULL: never)
-        con.execute("ALTER TABLE spotify ADD COLUMN checked TEXT")
-    except sqlite3.OperationalError:
-        pass
+    # ADR-0018/0019: when the artist's releases were last checked (NULL: never), and the
+    # date of the newest one seen then.
+    for col in ("checked", "latest"):
+        try:
+            con.execute(f"ALTER TABLE spotify ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass
     # ADR-0017: per Release (item id) its Spotify album and the tracks the playlist takes
     # from it ("[]": not on Spotify, at least not yet).
     con.execute("CREATE TABLE IF NOT EXISTS spotify_albums(item TEXT PRIMARY KEY, album TEXT, tracks TEXT, ts TEXT)")
@@ -1175,18 +1178,45 @@ def wants_notice(match_kind, artists, sources, favorites):
     return True
 
 
-def _announce(con, kind, match_kind, x, artists, favorites, title, body, tags):
-    """Notify one new match, or only list it when NOTIFY_FILTER leaves it out. Returns
-    "quiet" (listed, marked seen), "sent" (marked seen) or "failed" (retried next cycle)."""
-    rid = x["url"] if kind == "release" else x["id"]
-    if not wants_notice(match_kind, artists, x.get("sources"), favorites):
-        mark_seen(con, rid)
-        return "quiet"
-    if notify(title, body, url=x["url"], tags=tags):
-        mark_seen(con, rid)
-        record_item(con, kind, match_kind, x, True)
-        return "sent"
-    return "failed"
+BUNDLE_MIN = 4     # this many Notifications from one scan go out as one message
+BUNDLE_LINES = 12
+
+
+def _announce(con, kind, entries):
+    """Announce the new matches of one scan: [(match kind, item, artists, title, body,
+    tags)]. NOTIFY_FILTER leaves some out: those are only listed (marked seen). From
+    BUNDLE_MIN on, the rest goes out as one message naming them all (ADR-0019), else one
+    message each. An item is marked seen only once its message is out, so an ntfy outage
+    retries it next cycle. Returns how many were only listed."""
+    favorites = norm_set(kv_get(con, "favorites") or [])
+    quiet, loud = 0, []
+    for e in entries:
+        match_kind, x, artists = e[:3]
+        if wants_notice(match_kind, artists, x.get("sources"), favorites):
+            loud.append(e)
+        else:
+            mark_seen(con, x["url"] if kind == "release" else x["id"])
+            quiet += 1
+
+    def sent(group):
+        for match_kind, x, *_ in group:
+            mark_seen(con, x["url"] if kind == "release" else x["id"])
+            record_item(con, kind, match_kind, x, True)
+
+    if len(loud) >= BUNDLE_MIN:
+        lines = [f"• {title}" for _, _, _, title, _, _ in loud[:BUNDLE_LINES]]
+        if len(loud) > BUNDLE_LINES:
+            lines.append(f"… and {len(loud) - BUNDLE_LINES} more")
+        noun = "releases" if kind == "release" else "concerts"
+        if notify(f"{len(loud)} new {noun}", "\n".join(lines),
+                  tags=["guitar"] if kind == "release" else ["stadium"]):
+            sent(loud)
+        return quiet
+    for e in loud:
+        _, x, _, title, body, tags = e
+        if notify(title, body, url=x["url"], tags=tags):
+            sent([e])
+    return quiet
 
 
 # ------------------------------------------------------------- spotify sync
@@ -1456,11 +1486,13 @@ def _sync_spotify(con, sp, taste, similar, untagged):
 # ADR-0018. Metal Archives lists metal only; the rock half of the taste set never had a
 # release feed. Spotify has every band's albums and singles: each cycle checks a slice of
 # the artists with a known Spotify id, oldest check first, so the whole set comes round
-# every few days. Favorite artists are checked at least daily.
+# every few days. Favorite artists are checked at least daily; on Fridays, when nearly
+# everything comes out, Favorite and active artists go first (ADR-0019).
 FEED_CHECKS = 100        # artists per cycle (two requests each)
 FEED_FAVORITE_HOURS = 20
 FEED_NEW_DAYS = 14       # older Releases are listed but not announced (> a full round)
 FEED_PAUSE = 0.2         # seconds between requests: Spotify's rate limit is undisclosed
+FEED_ACTIVE_DAYS = 365   # an artist with a release this recent counts as active
 
 
 def artist_releases(sp, aid):
@@ -1490,16 +1522,36 @@ def spotify_release(album, band):
 
 
 def feed_due(rows, favorites, limit, now=None):
-    """Artist keys to check this cycle from [(key, checked ts or None)]: Favorite artists
-    not checked for FEED_FAVORITE_HOURS first, then the longest-unchecked."""
+    """Artist keys to check this cycle from [(key, checked ts or None, latest release
+    date or None)]. Usually: Favorite artists not checked for FEED_FAVORITE_HOURS, then
+    the longest-unchecked. On a Friday (UTC), the day Spotify releases come out: first
+    the Favorite artists, then the active ones (latest release first), each only if not
+    checked yet that day; then as usual."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    today = now.date().isoformat()
+    active_since = (now.date() - datetime.timedelta(days=FEED_ACTIVE_DAYS)).isoformat()
 
     def age(ts):
         return (now - datetime.datetime.fromisoformat(ts)).total_seconds() / 3600 if ts else 1e9
 
-    first = {nn for nn, ts in rows if nn in favorites and age(ts) >= FEED_FAVORITE_HOURS}
-    rows = sorted(rows, key=lambda r: (r[0] not in first, -age(r[1]), r[0]))
-    return [nn for nn, _ in rows[:limit]]
+    def day_no(date):
+        try:
+            return datetime.date.fromisoformat(date or "").toordinal()
+        except ValueError:
+            return 0
+
+    def rank(row):
+        nn, ts, latest = row
+        if now.weekday() == 4 and (ts or "")[:10] != today:
+            if nn in favorites:
+                return (0, -age(ts), nn)
+            if (latest or "") >= active_since and day_no(latest):
+                return (1, -day_no(latest), nn)   # the latest release first
+        if nn in favorites and age(ts) >= FEED_FAVORITE_HOURS:
+            return (0, -age(ts), nn)
+        return (2, -age(ts), nn)
+
+    return [row[0] for row in sorted(rows, key=rank)[:limit]]
 
 
 def spotify_releases(con, sp, taste, similar):
@@ -1509,17 +1561,17 @@ def spotify_releases(con, sp, taste, similar):
     names = {normalize(n): n for n in taste}
     known_keys = set(names)
     names.update((nn, e["name"]) for nn, e in similar.items() if nn not in names)
-    ids = {nn: (sid, checked) for nn, sid, checked in con.execute(
-        "SELECT nn, id, checked FROM spotify WHERE id IS NOT NULL AND id != ''") if nn in names}
+    ids = {nn: (sid, checked, latest) for nn, sid, checked, latest in con.execute(
+        "SELECT nn, id, checked, latest FROM spotify WHERE id IS NOT NULL AND id != ''") if nn in names}
     favorites = norm_set(kv_get(con, "favorites") or [])
-    due = feed_due([(nn, c) for nn, (_, c) in ids.items()], favorites, FEED_CHECKS)
+    due = feed_due([(nn, c, lt) for nn, (_, c, lt) in ids.items()], favorites, FEED_CHECKS)
     today = datetime.date.today()
     oldest = (today - datetime.timedelta(days=BACKFILL_DAYS)).isoformat()
     fresh = (today - datetime.timedelta(days=FEED_NEW_DAYS)).isoformat()
     have = release_keys(con)
     new_known, new_disc, listed = [], [], 0
     for nn in due:
-        sid, checked = ids[nn]
+        sid, checked, _ = ids[nn]
         try:
             albums = artist_releases(sp, sid)
         except spotipy.SpotifyException as ex:
@@ -1542,7 +1594,10 @@ def spotify_releases(con, sp, taste, similar):
                 listed += 1
             else:
                 (new_known if kind == "known" else new_disc).append(x)
-        con.execute("UPDATE spotify SET checked=? WHERE nn=?", (now_iso(), nn))
+        # "2024" and "2024-05" (no exact day) count as that year's/month's first day
+        latest = max(((a.get("release_date") or "") + "-01-01")[:10] for a in albums) if albums else None
+        con.execute("UPDATE spotify SET checked=?, latest=COALESCE(?, latest) WHERE nn=?",
+                    (now_iso(), latest, nn))
     quiet = announce_releases(con, new_known, new_disc)
     if due:
         log(f"spotify releases: checked {len(due)} of {len(ids)} artists -> "
@@ -1705,15 +1760,12 @@ def run_concerts(con, taste_norm, similar):
                f"you'll be pinged on new ones from here on.", tags=["stadium"])
         log(f"concerts: seeded {len(new_known) + len(new_disc)} shows (no spam)")
     else:
-        favorites = norm_set(kv_get(con, "favorites") or [])
-        quiet = 0
-        for e in new_known:
-            quiet += "quiet" == _announce(con, "concert", "known", e, e["acts"], favorites,
-                                   _concert_title(e), _concert_body(e), ["stadium"])
-        for e in new_disc:
-            body = _concert_body(e) + f"\n🔍 similar to {', '.join(e['sources'][:4])}"
-            quiet += "quiet" == _announce(con, "concert", "discovery", e, e["acts"], favorites,
-                                   _concert_title(e), body, ["stadium", "mag"])
+        quiet = _announce(con, "concert", [
+            ("known", e, e["acts"], _concert_title(e), _concert_body(e), ["stadium"]) for e in new_known
+        ] + [
+            ("discovery", e, e["acts"], _concert_title(e),
+             _concert_body(e) + f"\n🔍 similar to {', '.join(e['sources'][:4])}", ["stadium", "mag"])
+            for e in new_disc])
         log(f"concerts: {len(events)} shows -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery" + (f" ({quiet} listed without a notification)" if quiet else ""))
 
@@ -1755,17 +1807,14 @@ def run_releases(con, taste, taste_norm, similar):
 
 
 def announce_releases(con, new_known, new_disc):
-    """Announce new Release matches of either feed; returns how many stayed quiet."""
-    favorites = norm_set(kv_get(con, "favorites") or [])
-    quiet = 0
-    for r in new_known:
-        quiet += "quiet" == _announce(con, "release", "known", r, r.get("bands") or [r["band"]], favorites,
-                                      f"{r['band']} – {r['album']}", _meta(r), ["guitar"])
-    for r in new_disc:
-        body = _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}"
-        quiet += "quiet" == _announce(con, "release", "discovery", r, r.get("bands") or [r["band"]], favorites,
-                                      f"{r['band']} – {r['album']}", body, ["mag"])
-    return quiet
+    """Announce new Release matches of either source; returns how many stayed quiet."""
+    return _announce(con, "release", [
+        ("known", r, r.get("bands") or [r["band"]], f"{r['band']} – {r['album']}", _meta(r), ["guitar"])
+        for r in new_known
+    ] + [
+        ("discovery", r, r.get("bands") or [r["band"]], f"{r['band']} – {r['album']}",
+         _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}", ["mag"])
+        for r in new_disc])
 
 
 BACKFILL_DAYS = 90   # = PLAYLIST_DAYS: what the Release playlist can use
@@ -2176,9 +2225,15 @@ def selftest():
     assert spotify_release(dict(sa, artists=[{"name": "Papa"}]), "Ghost")["bands"] == ["Ghost", "Papa"]
     t0 = datetime.datetime(2026, 12, 22, 12, tzinfo=datetime.timezone.utc)
     ago = lambda h: (t0 - datetime.timedelta(hours=h)).isoformat()
-    rows = [("a", ago(1)), ("b", None), ("c", ago(50)), ("fav", ago(21)), ("fav2", ago(2))]
-    assert feed_due(rows, {"fav", "fav2"}, 3, t0) == ["fav", "b", "c"]
+    rows = [("a", ago(1), None), ("b", None, None), ("c", ago(50), None), ("fav", ago(21), None),
+            ("fav2", ago(2), None)]
+    assert feed_due(rows, {"fav", "fav2"}, 3, t0) == ["fav", "b", "c"]          # a Tuesday
     assert feed_due(rows, set(), 10, t0) == ["b", "c", "fav", "fav2", "a"]
+    fri = datetime.datetime(2026, 12, 25, 6, tzinfo=datetime.timezone.utc)
+    ago = lambda h: (fri - datetime.timedelta(hours=h)).isoformat()
+    rows = [("idle", None, "2019-05-01"), ("new", ago(10), "2026-11-01"), ("newer", ago(10), "2026-12-01"),
+            ("done", ago(2), "2026-12-20"), ("fav", ago(10), None)]
+    assert feed_due(rows, {"fav"}, 4, fri) == ["fav", "newer", "new", "idle"]   # "done": checked today
 
     # The Spotify release feed end to end on a fresh DB, Spotify stubbed: the first check
     # only lists, the next announces what is new, Metal Archives' copy is not doubled.
@@ -2203,12 +2258,37 @@ def selftest():
         c.execute("UPDATE spotify SET checked=?", (ago(30),))
         spotify_releases(c, None, ["Ghost", "Mayhem"], {})
         assert sent == ["Ghost – New One"], sent
+        assert c.execute("SELECT latest FROM spotify WHERE nn='ghost'").fetchone()[0] == day(1)
         assert c.execute("SELECT date FROM items WHERE id=?", (SPOTIFY_ALBUM_URL + "G2",)).fetchone()[0] == day(1)
         # and Metal Archives finding a Release that Spotify brought in first leaves it alone
         assert drop_duplicates(c, [{"url": "ma:2", "band": "Ghost", "bands": ["Ghost"], "album": "New One"}]) == []
         assert seen_has(c, "ma:2")
     finally:
         globals().update(real)
+
+    # ADR-0019: from BUNDLE_MIN announcements on, one message; the filtered-out ones stay quiet.
+    c = db(":memory:")
+    sent = []
+    real = {k: globals()[k] for k in ("notify",)}
+    globals()["notify"] = lambda title, body, **k: sent.append((title, body)) or True
+    saved = CFG.notify_filter
+    try:
+        rel = lambda i, band: {"url": f"r{i}", "band": band, "bands": [band], "album": f"A{i}",
+                               "type": "EP", "genre": "", "date": ""}
+        CFG.notify_filter = "all"
+        assert announce_releases(c, [rel(1, "Ghost"), rel(2, "Mayhem"), rel(3, "Opeth")], []) == 0
+        assert [t for t, _ in sent] == ["Ghost – A1", "Mayhem – A2", "Opeth – A3"]
+        sent.clear()
+        assert announce_releases(c, [rel(i, f"Band{i}") for i in range(4, 20)], []) == 0
+        assert len(sent) == 1 and sent[0][0] == "16 new releases" and "… and 4 more" in sent[0][1], sent
+        assert c.execute("SELECT COUNT(*) FROM items WHERE notified=1").fetchone()[0] == 19
+        assert seen_has(c, "r19")
+        sent.clear()
+        CFG.notify_filter = "favorites"   # nobody's a favorite: listed, not announced
+        assert announce_releases(c, [rel(i, f"Band{i}") for i in range(20, 25)], []) == 5 and sent == []
+    finally:
+        globals().update(real)
+        CFG.notify_filter = saved
 
     # Eventim: a day with more than 50 shows across the cities is asked for city by city.
     busy = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()

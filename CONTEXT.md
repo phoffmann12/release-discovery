@@ -34,7 +34,8 @@ code, ADRs, and notifications. Don't drift to synonyms.
 - **Notification** — the announcement of a matched Release or Concert, tagged
   known-artist or discovery: an ntfy push (ADR-0005), a notification posted by the
   Companion app when it polls (ADR-0012), or both. An item counts as announced once
-  the service has handed it to its channel(s).
+  the service has handed it to its channel(s). From 4 in one scan (or one poll), a
+  single message lists them all (ADR-0019).
 - **Concert** — an upcoming live event from **Eventim** (ADR-0008) within the
   user's cities and date window, a candidate for a notification. Matched the same
   way as a Release: its performers (Eventim `attractions`) are checked against the

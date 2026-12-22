@@ -93,6 +93,29 @@ object Push {
         }
     }
 
+    /** From this many new matches in one poll on, a single notification lists them. */
+    const val BUNDLE_MIN = 4
+
+    private fun postBundle(context: Context, channel: String, title: String, lines: List<String>, tap: Intent) {
+        if (!permitted(context)) return
+        val style = NotificationCompat.InboxStyle()
+        lines.take(6).forEach { style.addLine(it) }
+        if (lines.size > 6) style.setSummaryText("und ${lines.size - 6} weitere")
+        val notification = NotificationCompat.Builder(context, channel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title).setContentText(lines.take(3).joinToString(", "))
+            .setStyle(style)
+            .setContentIntent(PendingIntent.getActivity(
+                context, 2, tap, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            .setAutoCancel(true)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(title.hashCode(), notification)
+        } catch (e: SecurityException) {
+            // permission revoked between the check and the call
+        }
+    }
+
     private fun describe(item: MatchItem): String {
         val detail = if (item.isConcert) listOf(item.venue, germanDate(item.date))
         else listOf(item.type, item.genre, germanDate(item.date))
@@ -115,7 +138,11 @@ object Push {
             // rather than replaying everything the service ever announced.
             val cursor = p.getString(CURSOR, "").orEmpty().ifEmpty { status.now }
             val fresh = api.matchesSince(cursor)
-            for (item in fresh) {
+            if (fresh.size >= BUNDLE_MIN) {
+                // One scan, many finds (a Friday on Spotify): one notification, as on ntfy (ADR-0019)
+                val channel = if (fresh.all { it.isConcert }) CONCERTS else RELEASES
+                postBundle(context, channel, bundleTitle(fresh), fresh.map { it.title }, app)
+            } else for (item in fresh) {
                 val tap = if (item.url.isBlank()) app else Intent(Intent.ACTION_VIEW, Uri.parse(item.url))
                 post(context, item.id.hashCode(), if (item.isConcert) CONCERTS else RELEASES, item.title, describe(item), tap)
             }
@@ -142,6 +169,19 @@ object Push {
             }
             return true
         }
+    }
+}
+
+/** The title of the one notification for many new matches (ADR-0019). */
+fun bundleTitle(items: List<MatchItem>): String {
+    val concerts = items.count { it.isConcert }
+    val releases = items.size - concerts
+    val r = if (releases == 1) "1 neues Release" else "$releases neue Releases"
+    val c = if (concerts == 1) "1 neues Konzert" else "$concerts neue Konzerte"
+    return when {
+        concerts == 0 -> r
+        releases == 0 -> c
+        else -> "$r, $c"
     }
 }
 

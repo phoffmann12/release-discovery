@@ -71,7 +71,8 @@ both together.
    silent 90-day `backfill_releases`) and
    `run_concerts` (Eventim's undocumented search API, per city). Each matches against the
    taste and similar sets, records matches in `items`, and announces those not in `seen`
-   through `_announce`, which applies `NOTIFY_FILTER` (ADR-0014).
+   through `_announce`, which applies `NOTIFY_FILTER` (ADR-0014) and bundles 4+ of one
+   scan into one message (ADR-0019; the app's `Push.kt` bundles the same way).
 3. `sync_spotify` — first the Spotify half of the release feed (`spotify_releases`,
    ADR-0018: 100 artists per cycle by `spotify.checked`, two requests each; Releases are
    deduped across sources by `release_key`), then Spotify ids for Discovery artists (one

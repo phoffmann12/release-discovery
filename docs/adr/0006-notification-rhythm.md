@@ -26,5 +26,6 @@ Decide when and how matched Releases reach the user.
 ## Consequences
 - Busy days produce several separate pings. Accepted (user chose per-match over a
   digest). (ponytail: if one scan surfaces a burst, coalesce that scan's matches
-  into a single message — a one-line change, only if the pings annoy.)
+  into a single message — a one-line change, only if the pings annoy.) Done in
+  ADR-0019, once Spotify releases made Friday bursts likely.
 - No digest scheduling/state needed; push-and-forget per match.

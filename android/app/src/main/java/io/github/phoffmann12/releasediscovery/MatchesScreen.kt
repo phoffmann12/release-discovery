@@ -186,8 +186,8 @@ fun MatchesScreen(vm: AppViewModel) {
                 Choice("Ausgeblendete", true) { vm.setMatchesFilter { copy(hidden = false) } }
                 ChipDivider()
             }
-            Choice("Releases", f.kind == "release") { vm.setMatchesFilter { copy(kind = if (kind == "release") "" else "release") } }
-            Choice("Konzerte", f.kind == "concert") { vm.setMatchesFilter { copy(kind = if (kind == "concert") "" else "concert") } }
+            Choice("Releases", f.kind == "release") { vm.setMatchesFilter { withKind(if (kind == "release") "" else "release") } }
+            Choice("Konzerte", f.kind == "concert") { vm.setMatchesFilter { withKind(if (kind == "concert") "" else "concert") } }
             ChipDivider()
             Choice("Lieblingsbands", f.match == "favorite") { vm.setMatchesFilter { copy(match = if (match == "favorite") "" else "favorite") } }
             Choice("Meine Bands", f.match == "known") { vm.setMatchesFilter { copy(match = if (match == "known") "" else "known") } }
