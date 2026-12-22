@@ -217,6 +217,10 @@ cd android && RD_TEST_URL=http://127.0.0.1:8787 nix-shell --run 'gradle testDebu
 - **Spotify re-auth ~every 6 months.** Spotify expires refresh tokens; when that
   happens the bot pings your ntfy topic to re-run `... notifier auth`. It keeps
   scanning on your last-known taste until you do.
+- **Bands with the same name** (ADR-0020): Metal Archives has four bands called
+  Witchcraft. Where MusicBrainz links your band to its Metal Archives page, only that
+  band's releases count; a namesake's are left out (and taken out of the list if they
+  got in before). Bands MusicBrainz has no such link for are still matched by name.
 - **Metal Archives has no API** and blocks bots — this reads its internal JSON
   endpoints via `curl_cffi` Chrome TLS impersonation (a plain browser user-agent
   gets 403'd) at ~1 req/s. It can break if MA changes its markup or tightens

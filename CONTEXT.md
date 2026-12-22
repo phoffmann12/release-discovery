@@ -25,7 +25,9 @@ code, ADRs, and notifications. Don't drift to synonyms.
   co-listening data, scored 0–1 against each list's top hit. See ADR-0002, ADR-0013. Must pass the
   Genre gate itself — a rock band's neighbours are not all rock.
 - **Known-artist match** — a Release whose band is in the Taste set. Serves the
-  "never miss a drop" goal. Fires for *all* release types.
+  "never miss a drop" goal. Fires for *all* release types. Matched by name, except
+  that a **namesake** — another Metal Archives band of the same name, told apart by
+  the Metal Archives page MusicBrainz links the artist to — never matches (ADR-0020).
 - **Discovery match** — a Release whose band is a **high-confidence** Similar
   artist not itself in the Taste set: match score ≥0.6 to any one taste artist, or
   similar to ≥2 taste artists (consensus) *and* a best match ≥0.3 (the consensus

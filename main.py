@@ -772,8 +772,9 @@ def parse_row(row):
     # Split releases carry MULTIPLE band anchors in col 0 — parse them all so a band
     # listed second on a split still matches (review #6; CONTEXT counts splits).
     try:
-        bands = [html.unescape(t).strip() for _, t in _A_RE.findall(row[0])] or [_text(row[0])]
-        bands = [b for b in bands if b]
+        pairs = [(html.unescape(t).strip(), href) for href, t in _A_RE.findall(row[0])] or [(_text(row[0]), "")]
+        pairs = [(b, u) for b, u in pairs if b]
+        bands = [b for b, _ in pairs]
         am = _A_RE.search(row[1])
         album_url = am.group(1) if am else ""
         if not bands or not album_url:
@@ -781,6 +782,7 @@ def parse_row(row):
         return {
             "band": " / ".join(bands),
             "bands": bands,
+            "band_urls": [u for _, u in pairs],   # ADR-0020: which band of that name
             "album": html.unescape(am.group(2)).strip() if am else _text(row[1]),
             "url": album_url,
             "type": _text(row[2]) if len(row) > 2 else "",
@@ -855,10 +857,118 @@ def drop_duplicates(con, rels):
     return out
 
 
-def match(releases, taste_norm, similar):
+# ------------------------------------------------------------------ namesakes
+# ADR-0020. Metal Archives has many bands of one name (four called Witchcraft), and a
+# Release matched by name alone may be another band's. MusicBrainz links most metal
+# artists to their Metal Archives page: where it does, only that page's Releases count.
+NAMESAKE_LOOKUPS = 150   # MusicBrainz artist lookups per cycle (1/s); the rest waits
+_MA_BAND_RE = re.compile(r"metal-archives\.com/(?:bands/[^/?#]+/|band\.php\?id=)(\d+)")
+
+
+def ma_band_id(url):
+    m = _MA_BAND_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def mb_ma_links(mbid):
+    """The Metal Archives band ids MusicBrainz links the artist to (often none)."""
+    data = _retry(_brainz_get, "mb", f"{MB_URL}/artist/{mbid}", {"inc": "url-rels", "fmt": "json"},
+                  attempts=3)
+    return sorted({ma_band_id((r.get("url") or {}).get("resource")) for r in (data or {}).get("relations") or []}
+                  - {""})
+
+
+class Namesakes:
+    """namesake(artist key, MA band page URL) -> True when MusicBrainz links the artist
+    to other Metal Archives pages than this one. Unknown (no mbid, no link, no band URL,
+    lookup budget spent or MusicBrainz down) -> False: matched by name as before."""
+
+    def __init__(self, con, budget=NAMESAKE_LOOKUPS):
+        self.con, self.budget = con, budget
+        self.breaker, self.down, self.looked = _Breaker("MusicBrainz"), False, 0
+
+    def links(self, mbid):
+        row = self.con.execute("SELECT ids, ts FROM ma_links WHERE mbid=?", (mbid,)).fetchone()
+        if row and not _expired(row[1], CFG.genre_tags_ttl_days, mbid):
+            return json.loads(row[0])
+        if self.down or self.looked >= self.budget:
+            return json.loads(row[0]) if row else []
+        self.looked += 1
+        try:
+            ids = mb_ma_links(mbid)
+            self.breaker.ok()
+        except Exception as ex:
+            try:
+                self.breaker.fail(ex)
+            except SourceDown:
+                self.down = True
+            return json.loads(row[0]) if row else []
+        self.con.execute("INSERT OR REPLACE INTO ma_links(mbid, ids, ts) VALUES(?, ?, ?)",
+                         (mbid, json.dumps(ids), now_iso()))
+        return ids
+
+    def __call__(self, key, url):
+        band = ma_band_id(url)
+        row = self.con.execute("SELECT mbid FROM mb WHERE nn=?", (key,)).fetchone() if band else None
+        if not row or not row[0]:
+            return False
+        ids = self.links(row[0])
+        return bool(ids) and band not in ids
+
+
+def attach_band_urls(con):
+    """Once (ADR-0020): Releases recorded before the band URLs were kept get them from a
+    fresh scan of the backfill window, so their namesakes can be found too."""
+    if kv_get(con, "ma_band_urls_attached"):
+        return
+    today = datetime.date.today()
+    try:
+        rels = scan_releases((today - datetime.timedelta(days=BACKFILL_DAYS)).isoformat(),
+                             (today + datetime.timedelta(days=CFG.lead_days)).isoformat())
+    except Exception as ex:
+        log(f"namesakes: Metal Archives failed ({type(ex).__name__}: {ex}); retrying next cycle")
+        return
+    urls = {r["url"]: r["band_urls"] for r in rels if r.get("band_urls")}
+    n = 0
+    for iid, data in con.execute("SELECT id, data FROM items WHERE kind='release'").fetchall():
+        d = json.loads(data)
+        if iid in urls and not d.get("band_urls"):
+            d["band_urls"] = urls[iid]
+            con.execute("UPDATE items SET data=? WHERE id=?", (json.dumps(d), iid))
+            n += 1
+    kv_set(con, "ma_band_urls_attached", True)
+    log(f"namesakes: band pages added to {n} recorded releases")
+
+
+def prune_namesakes(con, taste_norm, similar, namesake):
+    """Take Metal Archives Releases out of the Match list whose every matching band
+    turned out to be a namesake. They stay seen: never announced again either."""
+    gone = []
+    for iid, title, data in con.execute(
+            "SELECT id, title, data FROM items WHERE kind='release' AND id LIKE '%metal-archives.com%'").fetchall():
+        d = json.loads(data)
+        if not d.get("band_urls"):
+            continue
+        rel = {"bands": d.get("bands") or [], "band_urls": d["band_urls"]}
+        if not any(match([rel], taste_norm, similar, namesake)):
+            if any(any(normalize(b) in s for s in (taste_norm, similar)) for b in rel["bands"]):
+                gone.append((iid, title))
+    for iid, _ in gone:
+        con.execute("DELETE FROM items WHERE id=?", (iid,))
+    if gone:
+        log(f"namesakes: {len(gone)} releases by other bands of the same name removed "
+            f"(e.g. {', '.join(t for _, t in gone[:3])})")
+
+
+def match(releases, taste_norm, similar, namesake=None):
+    """(known, discovery) by band name. `namesake(key, band page URL)` may veto a name
+    match: the band on Metal Archives is another one of that name (ADR-0020)."""
     known, disc = [], []
     for rel in releases:
-        norms = [n for n in (normalize(b) for b in (rel.get("bands") or [rel.get("band", "")])) if n]
+        bands = rel.get("bands") or [rel.get("band", "")]
+        urls = rel.get("band_urls") or []
+        norms = [n for n, u in ((normalize(b), urls[i] if i < len(urls) else "") for i, b in enumerate(bands))
+                 if n and not (namesake and (n in taste_norm or n in similar) and namesake(n, u))]
         if any(n in taste_norm for n in norms):
             known.append(rel)
         else:
@@ -1014,6 +1124,8 @@ def db(path=None):
     con.execute("DROP TABLE IF EXISTS tags")
     con.execute("CREATE TABLE IF NOT EXISTS mb(nn TEXT PRIMARY KEY, mbid TEXT, tags TEXT, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS lb_similar(mbid TEXT PRIMARY KEY, data TEXT, ts TEXT)")
+    # ADR-0020: the Metal Archives band ids MusicBrainz links an artist to ("[]": none)
+    con.execute("CREATE TABLE IF NOT EXISTS ma_links(mbid TEXT PRIMARY KEY, ids TEXT, ts TEXT)")
     # ADR-0011: what the companion app shows and steers.
     con.execute("CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, kind TEXT, match TEXT, "
                 "title TEXT, date TEXT, url TEXT, notified INTEGER, data TEXT, ts TEXT)")
@@ -1093,7 +1205,9 @@ def record_item(con, kind, match_kind, x, notified):
         d = x.get("date", "")
         iid, title = x["url"], f"{x['band']} – {x['album']}"
         date = d if re.fullmatch(r"\d{4}-\d\d-\d\d", d or "") else ma_date_iso(d)
-        data = {k: x.get(k) for k in ("bands", "album", "type", "genre", "date")}
+        data = {k: x.get(k) for k in ("bands", "album", "type", "genre", "date", "band_urls")}
+        if not data["band_urls"]:
+            del data["band_urls"]
         url = x["url"]
     else:
         iid, title, date, url = x["id"], _concert_title(x), x.get("date", ""), x["url"]
@@ -1774,7 +1888,8 @@ def run_releases(con, taste, taste_norm, similar):
     """The Metal Archives half of a cycle. Returns False if the cycle should abort
     (first run with an empty taste — see below), True otherwise."""
     releases = scan_releases()
-    known, disc = match(releases, taste_norm, similar)
+    namesake = Namesakes(con)
+    known, disc = match(releases, taste_norm, similar, namesake)
     known, disc = drop_duplicates(con, known), drop_duplicates(con, disc)
 
     new_known = [r for r in known if not seen_has(con, r["url"])]
@@ -1802,7 +1917,12 @@ def run_releases(con, taste, taste_norm, similar):
         quiet = announce_releases(con, new_known, new_disc)
         log(f"scan: {len(releases)} releases -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery" + (f" ({quiet} listed without a notification)" if quiet else ""))
-        backfill_releases(con, taste_norm, similar)
+        backfill_releases(con, taste_norm, similar, namesake)
+        attach_band_urls(con)
+        prune_namesakes(con, taste_norm, similar, namesake)
+        if namesake.looked:
+            log(f"namesakes: {namesake.looked} MusicBrainz lookups"
+                + (" (MusicBrainz down, the rest waits)" if namesake.down else ""))
     return True
 
 
@@ -1820,7 +1940,7 @@ def announce_releases(con, new_known, new_disc):
 BACKFILL_DAYS = 90   # = PLAYLIST_DAYS: what the Release playlist can use
 
 
-def backfill_releases(con, taste_norm, similar):
+def backfill_releases(con, taste_norm, similar, namesake=None):
     """ADR-0018: once, the Metal Archives Releases of the last BACKFILL_DAYS days before
     the scan window, recorded silently — they fill the Match list and the Release
     playlist but are old news. Retried next cycle if Metal Archives fails."""
@@ -1833,7 +1953,7 @@ def backfill_releases(con, taste_norm, similar):
     except Exception as ex:
         log(f"backfill: Metal Archives failed ({type(ex).__name__}: {ex}); retrying next cycle")
         return
-    known, disc = match(rels, taste_norm, similar)
+    known, disc = match(rels, taste_norm, similar, namesake)
     known, disc = drop_duplicates(con, known), drop_duplicates(con, disc)
     for kind, rs in (("known", known), ("discovery", disc)):
         for r in rs:
@@ -1982,6 +2102,43 @@ def selftest():
              '<a href="/albums/split/9">Split LP</a>', 'Split', 'Black Metal', '2020']
     sp = parse_row(split)
     assert sp["bands"] == ["Aaa", "Bbb"] and sp["band"] == "Aaa / Bbb", sp
+    assert p["band_urls"] == ["https://x/bands/Metallica/125"] and sp["band_urls"] == ["/b/A/1", "/b/B/2"]
+
+    # ADR-0020: namesakes. MusicBrainz links Witchcraft (SE) to MA band 111 only.
+    assert ma_band_id("https://www.metal-archives.com/bands/Witchcraft/111") == "111"
+    assert ma_band_id("https://www.metal-archives.com/band.php?id=42") == "42"
+    assert ma_band_id("https://www.metal-archives.com/albums/x/y/5") == ""
+    c = db(":memory:")
+    c.executemany("INSERT INTO mb(nn, mbid, tags, ts) VALUES(?, ?, '[]', ?)",
+                  [("witchcraft", "mb-wc", now_iso()), ("invain", "mb-iv", now_iso()), ("glyph", "", now_iso())])
+    looked = []
+    real = {k: globals()[k] for k in ("mb_ma_links",)}
+    globals()["mb_ma_links"] = lambda mbid: looked.append(mbid) or {"mb-wc": ["111"], "mb-iv": []}[mbid]
+    try:
+        ns = Namesakes(c, budget=5)
+        ma = "https://www.metal-archives.com/bands/"
+        assert ns("witchcraft", ma + "Witchcraft/999")              # another Witchcraft
+        assert not ns("witchcraft", ma + "Witchcraft/111")          # ours
+        assert not ns("invain", ma + "In_Vain/5")                   # MusicBrainz has no MA link: can't tell
+        assert not ns("glyph", ma + "Glyph/7")                      # no mbid: can't tell
+        assert not ns("witchcraft", "")                             # no band page: can't tell
+        assert looked == ["mb-wc", "mb-iv"], looked                 # each looked up once, then cached
+        assert not Namesakes(c, budget=0)("unknown", ma + "X/1")
+        taste, sim = {"witchcraft"}, {"invain": {"sources": ["Opeth"]}}
+        wrong = {"bands": ["Witchcraft"], "band_urls": [ma + "Witchcraft/999"]}
+        right = {"bands": ["Witchcraft"], "band_urls": [ma + "Witchcraft/111"]}
+        split = {"bands": ["Witchcraft", "In Vain"], "band_urls": [ma + "Witchcraft/999", ma + "In_Vain/5"]}
+        assert match([wrong, right], taste, sim, ns) == ([right], [])
+        k, d = match([split], taste, sim, ns)                       # the split still matches on In Vain
+        assert k == [] and len(d) == 1 and d[0]["sources"] == ["Opeth"]
+        assert match([wrong], taste, sim) == ([wrong], [])          # without the check: by name
+        for i, r in enumerate((wrong, right)):
+            record_item(c, "release", "known", dict(r, url=f"https://www.metal-archives.com/albums/w/a/{i}",
+                                                    band="Witchcraft", album=f"A{i}"), False)
+        prune_namesakes(c, taste, sim, ns)
+        assert [r[0] for r in c.execute("SELECT id FROM items")] == ["https://www.metal-archives.com/albums/w/a/1"]
+    finally:
+        globals().update(real)
 
     cand = {
         "a": {"name": "A", "sources": {"x"}, "score": 0.7},           # strong score -> in
