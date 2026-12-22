@@ -47,7 +47,8 @@ code, ADRs, and notifications. Don't drift to synonyms.
   the taste refresh runs whenever either feed is on (ADR-0009).
 - **Override** — a manual per-artist decision that beats the Genre gate (ADR-0011):
   **allow** (always passes, and is followed even if Spotify doesn't know the artist)
-  or **block** (never matches anything).
+  or **block** (never matches anything, and the matches it takes away leave the
+  Match list until the block is lifted, ADR-0016).
 - **Setting** — a configuration value the companion app may change at runtime; the
   env var is its default, a saved Setting overrides it (ADR-0011).
 - **Match list** — every matched Release and Concert the service has recorded, with

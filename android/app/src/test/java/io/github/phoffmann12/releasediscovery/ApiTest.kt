@@ -109,6 +109,25 @@ class ApiTest {
         }
     }
 
+    @Test fun blockingTakesMatchesAway() {
+        assumeTrue(url.isNotEmpty())
+        fun concerts() = api.matches(MatchFilter(kind = "concert"), 0).map { it.artists }
+        val köln = api.cities(MatchFilter()).toMap()["Köln"]!!
+        try {
+            // Slayer's show was matched on Slayer alone: blocked, it leaves the list and the counts
+            api.setOverride("Slayer", "block")
+            assertTrue(listOf("Slayer") !in concerts())
+            assertEquals(köln - 1, api.cities(MatchFilter()).toMap()["Köln"])
+            // a blocked support act doesn't take away a show whose headliner still matches
+            api.setOverride("Tribulation", "block")
+            assertTrue(listOf("Ghost", "Tribulation") in concerts())
+        } finally {
+            api.setOverride("Slayer", null)
+            api.setOverride("Tribulation", null)
+        }
+        assertTrue(listOf("Slayer") in concerts())
+    }
+
     @Test fun artistsAndOverrides() {
         assumeTrue(url.isNotEmpty())
         val dropped = api.artists("", "drop", "swift", 0)

@@ -9,7 +9,8 @@ or a VPN: it speaks cleartext HTTP, so don't publish the port to the internet.
                      within=<days>: dated from today to that many days ahead;
                      min_sources=<n>: known, or similar to at least n of the user's artists;
                      q=<text>: artist, title, venue, city or album contains it;
-                     hidden=1: only the hidden ones (default: only the visible ones)
+                     hidden=1: only the hidden ones (default: only the visible ones);
+                     matches a Block override took away are left out (ADR-0016)
   GET  /api/cities?match=&within=&min_sources=&q=&hidden=&order=   concert cities with their counts
   PUT  /api/hide       {id, hidden: bool}  hide a match from the list, or show it again
   GET  /api/matches?since=<notified_at>  what was announced after that moment, oldest first
@@ -87,18 +88,30 @@ def status(m, con, q, body):
             "spotify_error": m.kv_get(con, "spotify_error") or ""}
 
 
-def _favorites(m, con):
-    """The Favorite artists (ADR-0014) as artist keys, and `rd_fav(data)` on this
-    connection so the Match list can filter on them."""
+def _sql_functions(m, con):
+    """Registers the per-request SQL functions the Match list filters on; returns the
+    Favorite artists (ADR-0014) as artist keys.
+
+    rd_fav(data):     a Favorite artist is among the match's artists.
+    rd_blocked(data): a Block override has taken the match away (ADR-0016): one of its
+                      artists is blocked and none of the others still matches. Computed on
+                      read, so lifting the block brings the match straight back."""
     favs = m.norm_set(m.kv_get(con, "favorites") or [])
-    con.create_function("rd_fav", 1, lambda data: int(bool(
-        m.norm_set(m.item_artists(json.loads(data or "{}"))) & favs)))
+    blocked = {nn for nn, o in m.get_overrides(con).items() if o["mode"] == "block"}
+    live = (m.norm_set(m.kv_get(con, "taste") or []) | set(m.kv_get(con, "similar") or {})) - blocked
+
+    def keys(data):
+        return {m.artist_key(a) for a in m.item_artists(json.loads(data or "{}"))}
+
+    con.create_function("rd_fav", 1, lambda data: int(bool(keys(data) & favs)))
+    con.create_function("rd_blocked", 1, lambda data: int(bool(
+        blocked and (k := keys(data)) & blocked and not k & live)))
     return favs
 
 
 def _filter(m, q):
     """WHERE clauses shared by the match list and its city counts, plus the effective order.
-    Needs `_favorites` registered on the connection first."""
+    Needs `_sql_functions` registered on the connection first."""
     kind = _one(q, "kind", ("release", "concert"))
     match = _one(q, "match", ("known", "discovery", "favorite"))
     order = _one(q, "order", ("seen", "date")) or "seen"
@@ -109,6 +122,7 @@ def _filter(m, q):
         where.append("notified_at>?"); args.append(since)
     else:       # hidden ones only on request; the notification poll ignores hiding
         where.append("hidden=?"); args.append(1 if _one(q, "hidden", ("0", "1")) == "1" else 0)
+        where.append("rd_blocked(data)=0")
     if kind:
         where.append("kind=?"); args.append(kind)
     if match == "favorite":   # a Known-artist match by a Favorite artist
@@ -131,7 +145,7 @@ def _filter(m, q):
 
 
 def matches(m, con, q, body):
-    favs = _favorites(m, con)
+    favs = _sql_functions(m, con)
     where, args, order = _filter(m, q)
     city = q.get("city", [""])[0]
     if city:   # only concerts have a city, so this also narrows to concerts
@@ -163,7 +177,7 @@ def matches(m, con, q, body):
 
 
 def cities(m, con, q, body):
-    _favorites(m, con)
+    _sql_functions(m, con)
     where, args, _ = _filter(m, dict(q, kind=["concert"]))
     rows = con.execute("SELECT json_extract(data, '$.city') AS c, COUNT(*) FROM items WHERE "
                        + " AND ".join(where) + " GROUP BY c HAVING c<>'' ORDER BY COUNT(*) DESC, c", args)

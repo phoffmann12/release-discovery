@@ -209,15 +209,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setOverride(name: String, mode: String?) {
+    fun setOverride(name: String, mode: String?, undoable: Boolean = true) {
+        val before = overrides.firstOrNull { it.name.equals(name, ignoreCase = true) }?.mode
         call(block = { it.setOverride(name, mode) }) { ov ->
             overrides = ov
             artists = artists.map { if (it.name.equals(name, ignoreCase = true)) it.copy(override = mode) else it }
-            message = when (mode) {
+            // a block takes the artist's matches out of the list (ADR-0016), lifting it brings them back
+            loadMatches()
+            val text = when (mode) {
                 "block" -> "$name ist gesperrt."
                 "allow" -> "$name wird zugelassen – der Geschmack wird jetzt neu aufgebaut."
                 else -> "$name läuft wieder automatisch – der Geschmack wird jetzt neu aufgebaut."
             }
+            if (mode == "block" && undoable) say(text) { setOverride(name, before, undoable = false) } else message = text
         }
     }
 

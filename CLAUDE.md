@@ -87,7 +87,8 @@ Things that are easy to break:
   (25 failed requests in a row → `SourceDown`, refresh abandoned, `taste_error`
   reported). Don't swallow `SourceDown` — it is the only alarm for a dead source.
 - **Overrides** beat the gate: allow joins the taste set at refresh time; block is applied
-  at match time so it takes effect without a refresh.
+  at match time so it takes effect without a refresh, and `rd_blocked` in `api.py` drops
+  the matches it took away from the Match list on read (ADR-0016).
 - **Failure isolation.** A failing feed alerts once and must never block the other feed;
   Spotify auth failure keeps scanning on the last known taste.
 - **Spotify scopes.** spotipy writes the scope it *requested* into the cached token on
