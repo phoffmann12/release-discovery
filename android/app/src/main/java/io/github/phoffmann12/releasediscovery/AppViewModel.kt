@@ -16,6 +16,8 @@ import java.io.IOException
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("connection", Context.MODE_PRIVATE)
+    /** How the app looks and was left; unlike [prefs], it survives a disconnect. */
+    private val ui = app.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
     var serverUrl by mutableStateOf(prefs.getString("url", "") ?: ""); private set
     var token by mutableStateOf(prefs.getString("token", "") ?: ""); private set
@@ -115,7 +117,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var matches by mutableStateOf(emptyList<MatchItem>()); private set
     var matchesBusy by mutableStateOf(false); private set
     var matchesEnd by mutableStateOf(false); private set
-    var filter by mutableStateOf(MatchFilter()); private set
+    /** Starts with the chips chosen last time. */
+    var filter by mutableStateOf(MatchFilter.fromJson(ui.getString("filter", null))); private set
     /** The city chips: concert cities with their counts under the rest of [filter]. */
     var cities by mutableStateOf(emptyList<Pair<String, Int>>()); private set
     private var matchesRequest = 0
@@ -156,6 +159,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A city only narrows concerts, so it is dropped as soon as concerts are no longer chosen. */
     fun setMatchesFilter(change: MatchFilter.() -> MatchFilter) {
         filter = filter.change().let { if (it.kind == "concert") it else it.copy(city = "") }
+        ui.edit().putString("filter", filter.toJson()).apply()
         loadMatches()
     }
 

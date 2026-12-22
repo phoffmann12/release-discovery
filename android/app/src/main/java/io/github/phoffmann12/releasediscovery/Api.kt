@@ -42,7 +42,26 @@ data class MatchFilter(
     val kind: String = "", val match: String = "", val upcoming: Boolean = false,
     val city: String = "", val within: Int = 0, val minSources: Int = 0,
     val query: String = "", val hidden: Boolean = false,
-)
+) {
+    /** The chips, to remember between app starts; a search and the hidden list are left out. */
+    fun toJson(): String = JSONObject()
+        .put("kind", kind).put("match", match).put("upcoming", upcoming)
+        .put("city", city).put("within", within).put("min_sources", minSources)
+        .toString()
+
+    companion object {
+        /** What [toJson] wrote; anything unreadable gives the unfiltered list. */
+        fun fromJson(text: String?): MatchFilter = try {
+            val o = JSONObject(text ?: "")
+            MatchFilter(
+                o.optString("kind"), o.optString("match"), o.optBoolean("upcoming"),
+                o.optString("city"), o.optInt("within"), o.optInt("min_sources"),
+            )
+        } catch (e: JSONException) {
+            MatchFilter()
+        }
+    }
+}
 
 /** The Discovery playlist on Spotify; [needsAuth]: the service must be re-authorized first. */
 data class Playlist(val enabled: Boolean, val url: String, val tracks: Int, val artists: Int, val needsAuth: Boolean)
