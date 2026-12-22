@@ -13,7 +13,8 @@ Decide when and how matched Releases reach the user.
   tagged known-artist or discovery.
 - **Window = [today, today + `NOTIFY_LEAD_DAYS`]** (default 7): only releases
   dropping within the next week are announced. The feed is bounded with
-  `fromDate = today - MA_LOOKBACK_DAYS` (default **0**, i.e. today onward) and
+  `fromDate = today - MA_LOOKBACK_DAYS` (default **0**, i.e. today onward; **3** since
+  ADR-0018) and
   `toDate = today + lead` — MA filters server-side (verified). A far-future
   release stays silent until it enters the window. Raise `MA_LOOKBACK_DAYS` only
   for a downtime safety margin (re-catch releases that dropped while the service

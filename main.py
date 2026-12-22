@@ -126,7 +126,7 @@ class Cfg:
         self.db = e("STATE_DB", "/data/state.db")
         self.scan_interval = float(e("SCAN_INTERVAL_HOURS", "6"))
         self.ttl = float(e("TASTE_TTL_HOURS", "24"))
-        self.lookback = int(e("MA_LOOKBACK_DAYS", "0"))
+        self.lookback = int(e("MA_LOOKBACK_DAYS", "3"))
         self.lead_days = int(e("NOTIFY_LEAD_DAYS", "7"))
         self.score_min = float(e("SIMILAR_SCORE_MIN", "0.6"))
         self.consensus = int(e("SIMILAR_CONSENSUS", "2"))
@@ -791,14 +791,15 @@ def parse_row(row):
         return None
 
 
-def scan_releases():
+def scan_releases(from_date=None, to_date=None):
     # Window = [today - MA_LOOKBACK_DAYS, today + NOTIFY_LEAD_DAYS]. Default is
-    # [today, today+7]: only releases dropping within the next week. MA_LOOKBACK_DAYS
-    # (default 0) can be raised for a downtime safety margin. MA filters server-side,
-    # so far-future releases aren't returned until they enter the window (verified).
+    # [today-3, today+7]: releases dropping within the next week, plus a few days back as
+    # a downtime margin (ADR-0018; MA also adds releases after their date). MA filters
+    # server-side, so far-future releases aren't returned until they enter the window
+    # (verified); past windows work too (the one-time backfill uses one).
     today = datetime.date.today()
-    from_date = (today - datetime.timedelta(days=CFG.lookback)).isoformat()
-    to_date = (today + datetime.timedelta(days=CFG.lead_days)).isoformat()
+    from_date = from_date or (today - datetime.timedelta(days=CFG.lookback)).isoformat()
+    to_date = to_date or (today + datetime.timedelta(days=CFG.lead_days)).isoformat()
     releases, start, saw_rows = [], 0, False
     while True:
         j = ma_get("https://www.metal-archives.com/release/ajax-upcoming/json/1", {
@@ -821,6 +822,37 @@ def scan_releases():
             seen.add(r["url"])
             uniq.append(r)
     return uniq
+
+
+def release_key(band, title):
+    """A Release's identity across feeds (ADR-0018): band + title without an edition or
+    version suffix, so Metal Archives' "Stricken" and Spotify's "Stricken (Deluxe)" are
+    one Release."""
+    base = re.split(r" - | \(| \[", title or "")[0]
+    return artist_key(band) + "|" + (normalize(base) or normalize(title))
+
+
+def release_keys(con):
+    """{release_key: item id} of every recorded Release."""
+    out = {}
+    for iid, data in con.execute("SELECT id, data FROM items WHERE kind='release'"):
+        d = json.loads(data)
+        for b in item_artists(d):
+            out.setdefault(release_key(b, d.get("album") or ""), iid)
+    return out
+
+
+def drop_duplicates(con, rels):
+    """The Releases another feed recorded already, under another id, are marked seen and
+    left out: one Release, one entry, one notification."""
+    have, out = release_keys(con), []
+    for r in rels:
+        other = {have.get(release_key(b, r["album"])) for b in r.get("bands") or [r["band"]]} - {None}
+        if other and r["url"] not in other:
+            mark_seen(con, r["url"])
+        else:
+            out.append(r)
+    return out
 
 
 def match(releases, taste_norm, similar):
@@ -926,9 +958,20 @@ def scan_concerts():
         dates = sorted(e["date"] for e in parsed if e["date"])
         last = dates[-1] if dates else ""
         if not last or last <= cursor:
-            # A full batch all on one day (>50 shows) can't advance the cursor; step past it.
-            # Truncates same-day shows beyond 50 — implausible for a normal city list, but log it.
-            log(f"concerts: >50 shows dated {cursor}; some same-day shows may be skipped")
+            # A full batch all on one day (>50 shows) can't advance the cursor. Ask for that
+            # day city by city instead (a festival day fills one batch across six cities),
+            # then step past it. Only a single city with >50 shows on one day still loses some.
+            for city in CFG.concert_cities:
+                prods = eventim_get({
+                    "webId": CFG.eventim_webid, "language": CFG.eventim_lang,
+                    "page": 1, "top": 50, "sort": "DateAsc",
+                    "categories": CFG.eventim_category, "city_names": city,
+                    "date_from": cursor, "date_to": cursor}).json().get("products", [])
+                for e in (parse_event(p) for p in prods):
+                    if e and (e["id"] not in by_id or len(e["acts"]) > len(by_id[e["id"]]["acts"])):
+                        by_id[e["id"]] = e
+                if len(prods) >= 50:
+                    log(f"concerts: >50 shows in {city} on {cursor}; some may be skipped")
             cursor = (datetime.date.fromisoformat(cursor) + datetime.timedelta(days=1)).isoformat()
         else:
             cursor = last
@@ -991,6 +1034,10 @@ def db(path=None):
     # ADR-0015: Spotify artist id per artist key (tracks NULL: not looked up yet; the two
     # track URIs found with it are kept, but no longer feed a playlist since ADR-0017).
     con.execute("CREATE TABLE IF NOT EXISTS spotify(nn TEXT PRIMARY KEY, id TEXT, tracks TEXT, ts TEXT)")
+    try:   # ADR-0018: when the artist's releases were last checked (NULL: never)
+        con.execute("ALTER TABLE spotify ADD COLUMN checked TEXT")
+    except sqlite3.OperationalError:
+        pass
     # ADR-0017: per Release (item id) its Spotify album and the tracks the playlist takes
     # from it ("[]": not on Spotify, at least not yet).
     con.execute("CREATE TABLE IF NOT EXISTS spotify_albums(item TEXT PRIMARY KEY, album TEXT, tracks TEXT, ts TEXT)")
@@ -1040,7 +1087,9 @@ def record_item(con, kind, match_kind, x, notified):
     """Remember a matched Release/Concert so the companion app can list it. First sight
     wins (`ts` is when we first saw it); `notified` only ever flips to 1."""
     if kind == "release":
-        iid, title, date = x["url"], f"{x['band']} – {x['album']}", ma_date_iso(x.get("date", ""))
+        d = x.get("date", "")
+        iid, title = x["url"], f"{x['band']} – {x['album']}"
+        date = d if re.fullmatch(r"\d{4}-\d\d-\d\d", d or "") else ma_date_iso(d)
         data = {k: x.get(k) for k in ("bands", "album", "type", "genre", "date")}
         url = x["url"]
     else:
@@ -1160,14 +1209,26 @@ SPOTIFY_TTL_DAYS = 30
 SPOTIFY_MARKET = "DE"
 
 
+def name_keys(name):
+    """A band's name and its short form without a trailing "& The …" / "and the …"
+    ("Uncle Acid & The Deadbeats" ~ "Uncle Acid"), normalized."""
+    short = re.split(r"\s+(?:&|and|\+)\s+(?:the|his|her)\s+", name or "", maxsplit=1, flags=re.I)[0]
+    return {k for k in (normalize(name), normalize(short)) if k}
+
+
+def same_artist(a, b):
+    """Two spellings of one band name: equal, or one is the other's short form."""
+    ka, kb = name_keys(a), name_keys(b)
+    return normalize(a) in kb or normalize(b) in ka
+
+
 def spotify_pick(tracks, name, known_id=""):
     """(artist id, up to PLAYLIST_TRACKS track URIs) from a track search. Only tracks the
     artist leads count, one per title, so a remaster or live cut doesn't take a slot."""
-    key = normalize(name)
     aid = known_id
     for t in tracks if not aid else ():
         aid = next((a["id"] for a in (t or {}).get("artists") or []
-                    if a.get("id") and normalize(a.get("name")) == key), "")
+                    if a.get("id") and same_artist(a.get("name"), name)), "")
         if aid:
             break
     if not aid:
@@ -1195,12 +1256,12 @@ def spotify_lookup(sp, name, known_id=""):
 def album_pick(albums, band, title):
     """The Spotify album of a Release from an album search: by the band (normalized
     name), titled the same — or the same plus an edition suffix ("… (Deluxe)")."""
-    bkey, tkey = normalize(band), normalize(title)
-    if not bkey or not tkey:
+    tkey = normalize(title)
+    if not normalize(band) or not tkey:
         return None
     best = None
     for a in albums:
-        if not a or not any(normalize(x.get("name")) == bkey for x in a.get("artists") or []):
+        if not a or not any(same_artist(x.get("name"), band) for x in a.get("artists") or []):
             continue
         name = normalize(a.get("name"))
         if name == tkey:
@@ -1219,15 +1280,21 @@ def album_tracks_pick(tracks, n=PLAYLIST_TRACKS):
     return [t["uri"] for t in (full if len(full) >= min(n, len(tracks)) else tracks)[:n]]
 
 
-def release_album(sp, band, title):
-    """(album id, track URIs) of a Release on Spotify, or ("", []) when it isn't there."""
-    q = 'album:"%s" artist:"%s"' % (title.replace('"', " "), band.replace('"', " "))
-    res = sp.search(q=q, type="album", limit=10, market=SPOTIFY_MARKET)
-    album = album_pick(((res or {}).get("albums") or {}).get("items") or [], band, title)
-    if not album:
-        return "", []
-    items = (sp.album_tracks(album["id"], limit=50, market=SPOTIFY_MARKET) or {}).get("items") or []
-    return album["id"], album_tracks_pick(items)
+SPOTIFY_ALBUM_URL = "https://open.spotify.com/album/"
+
+
+def release_album(sp, band, title, album_id=""):
+    """(album id, track URIs) of a Release on Spotify, or ("", []) when it isn't there.
+    A Release from the Spotify feed brings its album id; the others are searched."""
+    if not album_id:
+        q = 'album:"%s" artist:"%s"' % (title.replace('"', " "), band.replace('"', " "))
+        res = sp.search(q=q, type="album", limit=10, market=SPOTIFY_MARKET)
+        album = album_pick(((res or {}).get("albums") or {}).get("items") or [], band, title)
+        if not album:
+            return "", []
+        album_id = album["id"]
+    items = (sp.album_tracks(album_id, limit=50, market=SPOTIFY_MARKET) or {}).get("items") or []
+    return album_id, album_tracks_pick(items)
 
 
 def block_sets(con):
@@ -1295,7 +1362,7 @@ def playlist_write(sp, pid, uris, rename=False):
     return pl["id"]
 
 
-def sync_spotify(con, similar):
+def sync_spotify(con, taste, similar, untagged=frozenset()):
     """Never raises: Spotify trouble must not cost a scan. Reported in /api/status."""
     try:
         sp = _spotify()
@@ -1305,7 +1372,7 @@ def sync_spotify(con, similar):
         kv_set(con, "spotify_error", f"{type(ex).__name__}: {ex}")
         return
     try:
-        _sync_spotify(con, sp, similar)
+        _sync_spotify(con, sp, taste, similar, untagged)
         kv_set(con, "spotify_error", "")
     except Exception as ex:
         msg = f"{type(ex).__name__}: {ex}"
@@ -1313,7 +1380,12 @@ def sync_spotify(con, similar):
         kv_set(con, "spotify_error", msg)
 
 
-def _sync_spotify(con, sp, similar):
+def _sync_spotify(con, sp, taste, similar, untagged):
+    if CFG.releases_enabled:
+        # ADR-0018: like the concerts, the Spotify release feed takes genre-proven artists
+        # only — "untagged passes" rests on a Metal Archives listing, which Spotify isn't.
+        spotify_releases(con, sp, [n for n in taste if normalize(n) not in untagged],
+                         {nn: e for nn, e in similar.items() if nn not in untagged})
     # Artist ids: the app opens Discovery artists on Spotify
     targets = discovery_artists(con, similar, CFG.concert_lookahead)
     since = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
@@ -1358,7 +1430,8 @@ def _sync_spotify(con, sp, similar):
         if looked == ALBUM_LOOKUPS:
             break
         looked += 1
-        album, uris = release_album(sp, band, title)
+        known = iid[len(SPOTIFY_ALBUM_URL):] if iid.startswith(SPOTIFY_ALBUM_URL) else ""
+        album, uris = release_album(sp, band, title, known)
         con.execute("INSERT OR REPLACE INTO spotify_albums(item, album, tracks, ts) VALUES(?, ?, ?, ?)",
                     (iid, album, json.dumps(uris), now_iso()))
         albums[iid] = (json.dumps(uris), now_iso())
@@ -1377,6 +1450,105 @@ def _sync_spotify(con, sp, similar):
                              "uris": uris, "releases": len(per_release), "source": "releases",
                              "ts": now_iso(), "needs_auth": False})
     log(f"spotify: Release playlist now {len(uris)} tracks from {len(per_release)} releases")
+
+
+# ------------------------------------------------------------ spotify release feed
+# ADR-0018. Metal Archives lists metal only; the rock half of the taste set never had a
+# release feed. Spotify has every band's albums and singles: each cycle checks a slice of
+# the artists with a known Spotify id, oldest check first, so the whole set comes round
+# every few days. Favorite artists are checked at least daily.
+FEED_CHECKS = 100        # artists per cycle (two requests each)
+FEED_FAVORITE_HOURS = 20
+FEED_NEW_DAYS = 14       # older Releases are listed but not announced (> a full round)
+FEED_PAUSE = 0.2         # seconds between requests: Spotify's rate limit is undisclosed
+
+
+def artist_releases(sp, aid):
+    """The artist's newest albums and singles/EPs (five of each; Spotify returns each
+    group newest first)."""
+    out = []
+    for group in ("album", "single"):
+        time.sleep(FEED_PAUSE)
+        res = sp._get(f"artists/{aid}/albums", include_groups=group, market=SPOTIFY_MARKET, limit=5)
+        out += [a for a in (res or {}).get("items") or [] if a]
+    return out
+
+
+def spotify_release(album, band):
+    """A Spotify album as a Release (the shape `parse_row` gives Metal Archives rows), or
+    None without a day-exact release date."""
+    if album.get("release_date_precision") != "day" or not album.get("id") or not album.get("name"):
+        return None
+    names = [a["name"] for a in album.get("artists") or [] if a.get("name")]
+    bands = names if any(same_artist(n, band) for n in names) else [band] + names
+    kind = album.get("album_type")
+    tracks = album.get("total_tracks") or 0
+    return {"band": " / ".join(bands), "bands": bands, "album": album["name"],
+            "url": SPOTIFY_ALBUM_URL + album["id"],
+            "type": "Full-length" if kind == "album" else ("EP" if tracks >= 4 else "Single"),
+            "genre": "", "date": album.get("release_date") or ""}
+
+
+def feed_due(rows, favorites, limit, now=None):
+    """Artist keys to check this cycle from [(key, checked ts or None)]: Favorite artists
+    not checked for FEED_FAVORITE_HOURS first, then the longest-unchecked."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+
+    def age(ts):
+        return (now - datetime.datetime.fromisoformat(ts)).total_seconds() / 3600 if ts else 1e9
+
+    first = {nn for nn, ts in rows if nn in favorites and age(ts) >= FEED_FAVORITE_HOURS}
+    rows = sorted(rows, key=lambda r: (r[0] not in first, -age(r[1]), r[0]))
+    return [nn for nn, _ in rows[:limit]]
+
+
+def spotify_releases(con, sp, taste, similar):
+    """Record and announce the Releases Spotify has for the due artists. An artist's first
+    check only records (seeding, as every feed does), as does a Release older than
+    FEED_NEW_DAYS. Releases already in from Metal Archives are skipped."""
+    names = {normalize(n): n for n in taste}
+    known_keys = set(names)
+    names.update((nn, e["name"]) for nn, e in similar.items() if nn not in names)
+    ids = {nn: (sid, checked) for nn, sid, checked in con.execute(
+        "SELECT nn, id, checked FROM spotify WHERE id IS NOT NULL AND id != ''") if nn in names}
+    favorites = norm_set(kv_get(con, "favorites") or [])
+    due = feed_due([(nn, c) for nn, (_, c) in ids.items()], favorites, FEED_CHECKS)
+    today = datetime.date.today()
+    oldest = (today - datetime.timedelta(days=BACKFILL_DAYS)).isoformat()
+    fresh = (today - datetime.timedelta(days=FEED_NEW_DAYS)).isoformat()
+    have = release_keys(con)
+    new_known, new_disc, listed = [], [], 0
+    for nn in due:
+        sid, checked = ids[nn]
+        try:
+            albums = artist_releases(sp, sid)
+        except spotipy.SpotifyException as ex:
+            if ex.http_status not in (400, 404):
+                raise
+            albums = []   # a stale id: nothing to find, check again next round
+        for album in albums:
+            x = spotify_release(album, names[nn])
+            if not x or not oldest <= x["date"] <= today.isoformat() or seen_has(con, x["url"]):
+                continue
+            if any(release_key(b, x["album"]) in have for b in x["bands"]):
+                continue   # Metal Archives (or another artist's check) has it already
+            have.update((release_key(b, x["album"]), x["url"]) for b in x["bands"])
+            kind = "known" if nn in known_keys else "discovery"
+            if kind == "discovery":
+                x["sources"] = similar[nn]["sources"]
+            record_item(con, "release", kind, x, False)
+            if checked is None or x["date"] < fresh:
+                mark_seen(con, x["url"])
+                listed += 1
+            else:
+                (new_known if kind == "known" else new_disc).append(x)
+        con.execute("UPDATE spotify SET checked=? WHERE nn=?", (now_iso(), nn))
+    quiet = announce_releases(con, new_known, new_disc)
+    if due:
+        log(f"spotify releases: checked {len(due)} of {len(ids)} artists -> "
+            f"{len(new_known)} new known, {len(new_disc)} new discovery"
+            + (f" ({quiet} listed without a notification)" if quiet else "")
+            + (f", {listed} older listed silently" if listed else ""))
 
 
 # --------------------------------------------------------------------- cycle
@@ -1551,6 +1723,7 @@ def run_releases(con, taste, taste_norm, similar):
     (first run with an empty taste — see below), True otherwise."""
     releases = scan_releases()
     known, disc = match(releases, taste_norm, similar)
+    known, disc = drop_duplicates(con, known), drop_duplicates(con, disc)
 
     new_known = [r for r in known if not seen_has(con, r["url"])]
     new_disc = [r for r in disc if not seen_has(con, r["url"])]
@@ -1574,18 +1747,52 @@ def run_releases(con, taste, taste_norm, similar):
                f"you'll be pinged on new ones from here on.", tags=["guitar"])
         log(f"first run: seeded {len(new_known) + len(new_disc)} releases (no spam)")
     else:
-        favorites = norm_set(kv_get(con, "favorites") or [])
-        quiet = 0
-        for r in new_known:
-            quiet += "quiet" == _announce(con, "release", "known", r, r.get("bands") or [r["band"]], favorites,
-                                   f"{r['band']} – {r['album']}", _meta(r), ["guitar"])
-        for r in new_disc:
-            body = _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}"
-            quiet += "quiet" == _announce(con, "release", "discovery", r, r.get("bands") or [r["band"]], favorites,
-                                   f"{r['band']} – {r['album']}", body, ["mag"])
+        quiet = announce_releases(con, new_known, new_disc)
         log(f"scan: {len(releases)} releases -> {len(new_known)} new known, "
             f"{len(new_disc)} new discovery" + (f" ({quiet} listed without a notification)" if quiet else ""))
+        backfill_releases(con, taste_norm, similar)
     return True
+
+
+def announce_releases(con, new_known, new_disc):
+    """Announce new Release matches of either feed; returns how many stayed quiet."""
+    favorites = norm_set(kv_get(con, "favorites") or [])
+    quiet = 0
+    for r in new_known:
+        quiet += "quiet" == _announce(con, "release", "known", r, r.get("bands") or [r["band"]], favorites,
+                                      f"{r['band']} – {r['album']}", _meta(r), ["guitar"])
+    for r in new_disc:
+        body = _meta(r) + f"\n🔍 similar to {', '.join(r['sources'][:4])}"
+        quiet += "quiet" == _announce(con, "release", "discovery", r, r.get("bands") or [r["band"]], favorites,
+                                      f"{r['band']} – {r['album']}", body, ["mag"])
+    return quiet
+
+
+BACKFILL_DAYS = 90   # = PLAYLIST_DAYS: what the Release playlist can use
+
+
+def backfill_releases(con, taste_norm, similar):
+    """ADR-0018: once, the Metal Archives Releases of the last BACKFILL_DAYS days before
+    the scan window, recorded silently — they fill the Match list and the Release
+    playlist but are old news. Retried next cycle if Metal Archives fails."""
+    if kv_get(con, "releases_backfilled"):
+        return
+    today = datetime.date.today()
+    try:
+        rels = scan_releases((today - datetime.timedelta(days=BACKFILL_DAYS)).isoformat(),
+                             (today - datetime.timedelta(days=CFG.lookback + 1)).isoformat())
+    except Exception as ex:
+        log(f"backfill: Metal Archives failed ({type(ex).__name__}: {ex}); retrying next cycle")
+        return
+    known, disc = match(rels, taste_norm, similar)
+    known, disc = drop_duplicates(con, known), drop_duplicates(con, disc)
+    for kind, rs in (("known", known), ("discovery", disc)):
+        for r in rs:
+            record_item(con, "release", kind, r, False)
+            mark_seen(con, r["url"])
+    kv_set(con, "releases_backfilled", True)
+    log(f"backfill: {len(rels)} releases of the last {BACKFILL_DAYS} days -> "
+        f"{len(known)} known, {len(disc)} discovery (listed, not announced)")
 
 
 def cycle(con):
@@ -1623,7 +1830,7 @@ def cycle(con):
     run_concerts(con, taste_norm - untagged,
                  {nn: e for nn, e in similar.items() if nn not in untagged})
     # ADR-0015: after the concerts, so a new Discovery concert makes it in this cycle.
-    sync_spotify(con, similar)
+    sync_spotify(con, taste, similar, untagged)
 
     kv_set(con, "last_error", "")
     kv_set(con, "last_cycle_ts", now_iso())
@@ -1681,6 +1888,31 @@ def require_env():
 
 
 # ------------------------------------------------------------------ selftest
+def inherited_verdicts(con, names, min_votes=3, share=0.8):
+    """Preview for an idea not yet decided: an untagged artist takes the genre of its
+    ListenBrainz similar artists. {name: (verdict, rock votes, other votes, rock examples)}
+    from the caches only (no network); verdict "rock" when >= min_votes of the tagged
+    similar artists are rock/metal and they make up >= share of them, "other" when the
+    others do, "unknown" otherwise (no mbid, no cached list, too few tagged)."""
+    out = {}
+    for name in names:
+        row = con.execute("SELECT mbid FROM mb WHERE nn=?", (artist_key(name),)).fetchone()
+        sim = row and row[0] and con.execute("SELECT data FROM lb_similar WHERE mbid=?", (row[0],)).fetchone()
+        rock, other = [], 0
+        for sname, _, _ in (json.loads(sim[0])[:CFG.similar_limit] if sim else []):
+            t = con.execute("SELECT tags FROM mb WHERE nn=?", (artist_key(sname),)).fetchone()
+            v = genre_verdict([tuple(x) for x in json.loads(t[0])]) if t else None
+            if v:
+                rock.append(sname)
+            elif v is False:
+                other += 1
+        n = len(rock) + other
+        verdict = ("rock" if len(rock) >= min_votes and len(rock) >= share * n else
+                   "other" if other >= min_votes and other >= share * n else "unknown")
+        out[name] = (verdict, len(rock), other, rock[:3])
+    return out
+
+
 def selftest():
     assert normalize("The Ökämp Band!") == "okampband", normalize("The Ökämp Band!")
     assert normalize("Mötley Crüe") == "motleycrue"
@@ -1922,6 +2154,92 @@ def selftest():
     assert not taken_by_block(["Feine Sahne Fischfilet", "Dritte Wahl"], {"feinesahnefischfilet"}, {"drittewahl"})
     assert not taken_by_block(["Ghost"], {"broilers"}, set())
 
+    # ADR-0018: one Release across feeds; names with and without "& The …".
+    assert release_key("Skagos", "Stricken (Deluxe Edition)") == release_key("SKAGOS", "Stricken")
+    assert release_key("Mgła", "Age of Excuse - Remastered") == release_key("Mgła", "Age of Excuse")
+    assert release_key("X", "(Untitled)") == "x|untitled"
+    assert same_artist("Uncle Acid & The Deadbeats", "Uncle Acid")
+    assert same_artist("Uncle Acid", "uncle acid and the deadbeats")
+    assert not same_artist("Uncle Acid", "Uncle")
+    assert spotify_pick([{"uri": "u1", "name": "Mt. Abraxas",
+                          "artists": [{"id": "ua", "name": "Uncle Acid & The Deadbeats"}]}], "Uncle Acid") == ("ua", ["u1"])
+
+    # ADR-0018: Spotify albums as Releases, and who is due for a check.
+    sa = {"id": "A1", "name": "Skeletá", "album_type": "album", "total_tracks": 10,
+          "release_date": "2026-12-01", "release_date_precision": "day", "artists": [{"name": "Ghost"}]}
+    r = spotify_release(sa, "Ghost")
+    assert r == {"band": "Ghost", "bands": ["Ghost"], "album": "Skeletá", "url": SPOTIFY_ALBUM_URL + "A1",
+                 "type": "Full-length", "genre": "", "date": "2026-12-01"}, r
+    assert spotify_release(dict(sa, album_type="single", total_tracks=5), "Ghost")["type"] == "EP"
+    assert spotify_release(dict(sa, album_type="single", total_tracks=2), "Ghost")["type"] == "Single"
+    assert spotify_release(dict(sa, release_date_precision="year"), "Ghost") is None
+    assert spotify_release(dict(sa, artists=[{"name": "Papa"}]), "Ghost")["bands"] == ["Ghost", "Papa"]
+    t0 = datetime.datetime(2026, 12, 22, 12, tzinfo=datetime.timezone.utc)
+    ago = lambda h: (t0 - datetime.timedelta(hours=h)).isoformat()
+    rows = [("a", ago(1)), ("b", None), ("c", ago(50)), ("fav", ago(21)), ("fav2", ago(2))]
+    assert feed_due(rows, {"fav", "fav2"}, 3, t0) == ["fav", "b", "c"]
+    assert feed_due(rows, set(), 10, t0) == ["b", "c", "fav", "fav2", "a"]
+
+    # The Spotify release feed end to end on a fresh DB, Spotify stubbed: the first check
+    # only lists, the next announces what is new, Metal Archives' copy is not doubled.
+    c = db(":memory:")
+    today = datetime.date.today()
+    day = lambda n: (today - datetime.timedelta(days=n)).isoformat()
+    albums = {"sp-ghost": [dict(sa, id="G1", name="Old One", release_date=day(40))],
+              "sp-mayhem": [dict(sa, id="M1", name="Daemon (Deluxe)", artists=[{"name": "Mayhem"}],
+                               release_date=day(2))]}
+    sent = []
+    real = {k: globals()[k] for k in ("artist_releases", "notify")}
+    globals().update(artist_releases=lambda sp, aid: albums.get(aid, []),
+                     notify=lambda title, *a, **k: sent.append(title) or True)
+    try:
+        c.executemany("INSERT INTO spotify(nn, id, ts) VALUES(?, ?, ?)",
+                      [("ghost", "sp-ghost", now_iso()), ("mayhem", "sp-mayhem", now_iso())])
+        record_item(c, "release", "known", {"url": "ma:1", "band": "Mayhem", "bands": ["Mayhem"],
+                                            "album": "Daemon", "date": "December 20th, 2026"}, False)
+        spotify_releases(c, None, ["Ghost", "Mayhem"], {})
+        assert sent == [] and c.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2   # Old One listed
+        albums["sp-ghost"].append(dict(sa, id="G2", name="New One", release_date=day(1)))
+        c.execute("UPDATE spotify SET checked=?", (ago(30),))
+        spotify_releases(c, None, ["Ghost", "Mayhem"], {})
+        assert sent == ["Ghost – New One"], sent
+        assert c.execute("SELECT date FROM items WHERE id=?", (SPOTIFY_ALBUM_URL + "G2",)).fetchone()[0] == day(1)
+        # and Metal Archives finding a Release that Spotify brought in first leaves it alone
+        assert drop_duplicates(c, [{"url": "ma:2", "band": "Ghost", "bands": ["Ghost"], "album": "New One"}]) == []
+        assert seen_has(c, "ma:2")
+    finally:
+        globals().update(real)
+
+    # Eventim: a day with more than 50 shows across the cities is asked for city by city.
+    busy = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
+
+    def prod(i, city, date):
+        return {"productId": f"{city}{i}", "link": f"https://e/{city}{i}", "name": f"Band {city}{i}",
+                "attractions": [{"name": f"Band {city}{i}"}],
+                "typeAttributes": {"liveEntertainment": {"startDate": date, "location": {"city": city}}}}
+    per_city = {"A": [prod(i, "A", busy) for i in range(30)], "B": [prod(i, "B", busy) for i in range(24)]}
+    asked = []
+
+    def fake_eventim(p):
+        asked.append((p["city_names"], p["date_from"], p["date_to"]))
+        if p["date_from"] > busy:
+            rows = []
+        elif "," in p["city_names"]:
+            rows = (per_city["A"] + per_city["B"])[:50]
+        else:
+            rows = per_city[p["city_names"]]
+        return type("R", (), {"json": lambda self: {"products": rows}})()
+    real = {k: globals()[k] for k in ("eventim_get",)}
+    saved = CFG.concert_cities
+    globals()["eventim_get"] = fake_eventim
+    CFG.concert_cities = ["A", "B"]
+    try:
+        assert len(scan_concerts()) == 54
+        assert ("A", busy, busy) in asked and ("B", busy, busy) in asked
+    finally:
+        globals().update(real)
+        CFG.concert_cities = saved
+
     # Search text and hidden column on a fresh DB.
     c = db(":memory:")
     assert "hidden" in [r[1] for r in c.execute("PRAGMA table_info(items)")]
@@ -1965,8 +2283,24 @@ if __name__ == "__main__":
             sys.exit(f"{sys.argv[2]}: not found on MusicBrainz (or MusicBrainz busy)")
         for name, _, score in lb_similar(mbid)[:CFG.similar_limit]:
             print(f"  {score:.2f}  {name}")
+    elif cmd == "inherit":
+        # Preview only, changes nothing: which untagged taste artists would count as
+        # rock/metal (and match concerts) if they took their similar artists' genre.
+        con = db()
+        names = [n for (n,) in con.execute(
+            "SELECT name FROM artists WHERE role='taste' AND verdict='untagged' ORDER BY name")]
+        got = inherited_verdicts(con, names)
+        by = {v: [n for n, g in got.items() if g[0] == v] for v in ("rock", "other", "unknown")}
+        print(f"{len(names)} untagged taste artists: {len(by['rock'])} would count as rock/metal, "
+              f"{len(by['other'])} as something else, {len(by['unknown'])} stay unknown\n")
+        for v, title in (("rock", "ROCK/METAL"), ("other", "SOMETHING ELSE")):
+            print(f"--- {title} ---")
+            for n in by[v]:
+                _, r, o, ex = got[n]
+                print(f"  {n}  ({r} rock / {o} other)" + (f"  e.g. {', '.join(ex)}" if ex and v == "rock" else ""))
+            print()
     elif cmd == "run":
         require_env()
         run_loop()
     else:
-        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest|genre|similar)")
+        sys.exit(f"unknown command: {cmd} (use run|once|auth|selftest|genre|similar|inherit)")

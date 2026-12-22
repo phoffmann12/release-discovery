@@ -42,8 +42,14 @@ m.token_scopes = lambda: {m.PLAYLIST_SCOPE}
 PLAYLIST = []
 m.playlist_write = lambda sp, pid, uris, rename=False: PLAYLIST.append(uris) or "pl1"
 # ADR-0017: every Release is on Spotify, two tracks each
-m.release_album = lambda sp, band, title: ("alb-" + m.normalize(title),
-                                           [f"spotify:track:{m.normalize(title)}-{i}" for i in (1, 2)])
+m.release_album = lambda sp, band, title, album_id="": (album_id or "alb-" + m.normalize(title),
+                                                         [f"spotify:track:{m.normalize(title)}-{i}" for i in (1, 2)])
+# ADR-0018: on Spotify, Ghost (the one taste artist with a Spotify id) put out a single
+# three days ago; the first check lists it without announcing it
+m.artist_releases = lambda sp, aid: [{
+    "id": "ghost-lachryma", "name": "Lachryma", "album_type": "single", "total_tracks": 2,
+    "release_date": (datetime.date.today() - datetime.timedelta(days=3)).isoformat(),
+    "release_date_precision": "day", "artists": [{"name": "Ghost"}]}] if aid == "sp-ghost" else []
 m.notify = lambda *a, **k: True
 real_sleep, m.time.sleep = time.sleep, lambda s: None
 
@@ -61,7 +67,7 @@ def release(i, band, album, kind, genre, date):
 shows = [show(1, "2099-01-01", "RheinEnergieSTADION", "Metallica")]
 releases = [release(1, "Metallica", "Reload II", "Full-length", "Thrash Metal", "January 5th, 2099")]
 m.scan_concerts = lambda: shows
-m.scan_releases = lambda: releases
+m.scan_releases = lambda frm=None, to=None: releases if frm is None else []   # no backfill
 con = m.db()
 m.cycle(con)   # first cycle seeds silently; what follows counts as new and "notified"
 shows += [show(2, "2099-02-10", "Palladium", "Slayer"),

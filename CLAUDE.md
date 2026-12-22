@@ -67,12 +67,15 @@ both together.
    MusicBrainz sheds search load, so never add per-artist searches to a hot path.
    Results are cached in `kv` and mirrored to the `artists` table with their verdicts. A change of `Cfg.taste_sig` (any setting that
    affects the sets) forces a refresh.
-2. `run_releases` (Metal Archives via `curl_cffi` Chrome impersonation, ~1 req/s) and
+2. `run_releases` (Metal Archives via `curl_cffi` Chrome impersonation, ~1 req/s; once a
+   silent 90-day `backfill_releases`) and
    `run_concerts` (Eventim's undocumented search API, per city). Each matches against the
    taste and similar sets, records matches in `items`, and announces those not in `seen`
    through `_announce`, which applies `NOTIFY_FILTER` (ADR-0014).
-3. `sync_spotify` — Spotify ids for Discovery artists (one track search each, cached in
-   `spotify`, ADR-0015), then the Release playlist: an album search + its tracks per
+3. `sync_spotify` — first the Spotify half of the release feed (`spotify_releases`,
+   ADR-0018: 100 artists per cycle by `spotify.checked`, two requests each; Releases are
+   deduped across sources by `release_key`), then Spotify ids for Discovery artists (one
+   track search each, cached in `spotify`, ADR-0015), then the Release playlist: an album search + its tracks per
    Release of the last 90 days, cached in `spotify_albums` (ADR-0017). Never raises.
 
 Things that are easy to break:

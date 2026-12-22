@@ -1,7 +1,8 @@
 # Metal release notifier
 
 Pushes an [ntfy](https://ntfy.sh) notification for new metal releases on
-[Metal Archives](https://www.metal-archives.com/) that match your Spotify taste —
+[Metal Archives](https://www.metal-archives.com/) — and new rock and metal releases
+on Spotify — that match your Spotify taste —
 both bands you already listen to and high-confidence similar bands. Only **rock and
 metal** artists count: everything else in your Spotify is filtered out by a
 [genre gate](#genre-gate-rock--metal-only). Optionally does
@@ -215,6 +216,19 @@ cd android && RD_TEST_URL=http://127.0.0.1:8787 nix-shell --run 'gradle testDebu
   Cloudflare (ADR-0003). If scans start 403ing or "returned rows but none
   parsed", that's the cause.
 - Tune discovery vs. noise via `SIMILAR_SCORE_MIN` / `SIMILAR_CONSENSUS` in `.env`.
+- **Releases from Spotify** (ADR-0018): Metal Archives lists metal only, so every
+  cycle also checks 100 of your bands on Spotify for new albums, singles and EPs —
+  all of them every few days, your favorite artists daily. A band's first check
+  only lists what it finds; after that, a release of the last 14 days is announced.
+  Bands without MusicBrainz genre tags are left out, as for concerts. A release
+  Metal Archives already brought in isn't listed twice.
+- **Backfill:** once after this update, the Metal Archives releases of the last 90
+  days are listed (not announced), so the Match list and the Release playlist don't
+  start empty. Metal Archives is scanned from 3 days back (`MA_LOOKBACK_DAYS`) to 7
+  days ahead (`NOTIFY_LEAD_DAYS`), so a short downtime or a late MA entry loses nothing.
+- `python main.py inherit` (in the container console) previews an idea, changing
+  nothing: which of your bands without genre tags would count as rock/metal if they
+  took the genre of their similar artists.
 
 ## Dev
 

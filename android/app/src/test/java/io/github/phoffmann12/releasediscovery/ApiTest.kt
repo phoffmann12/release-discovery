@@ -74,12 +74,12 @@ class ApiTest {
         assumeTrue(url.isNotEmpty())
         val s = api.status()
         assertEquals(1, s.counts["favorites"])
-        // the fixture's token may write playlists: the soon Megadeth show fills it
-        assertEquals(Playlist(true, "https://open.spotify.com/playlist/pl1", 2, 1, false), s.playlist)
+        // the fixture's token may write playlists: Metallica (MA) and Ghost (Spotify) fill it
+        assertEquals(Playlist(true, "https://open.spotify.com/playlist/pl1", 4, 2, false), s.playlist)
         assertEquals("", s.spotifyError)
         // Ghost is the Favorite artist: its concert and its release, nothing else
         val fav = api.matches(MatchFilter(match = "favorite"), 0)
-        assertEquals(setOf("Ghost live in Köln", "Ghost – Skeletá Live"), fav.map { it.title }.toSet())
+        assertEquals(setOf("Ghost live in Köln", "Ghost – Skeletá Live", "Ghost – Lachryma"), fav.map { it.title }.toSet())
         assertTrue(fav.all { it.favorite && !it.isDiscovery })
         assertEquals(mapOf("Ghost" to "sp-ghost", "Tribulation" to "sp-tribulation"), fav.single { it.isConcert }.spotify)
         assertEquals(mapOf("Megadeth" to "sp-megadeth"),

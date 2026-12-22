@@ -5,9 +5,10 @@ code, ADRs, and notifications. Don't drift to synonyms.
 
 ## Glossary
 
-- **Release** — a new or upcoming album/EP/etc. listed on Metal Archives that is
-  a candidate for a notification. All release types count (full-length, EP,
-  single, demo, split, live, compilation, reissue).
+- **Release** — a new or upcoming album/EP/etc. listed on Metal Archives, or a
+  new album/single/EP on Spotify, that is a candidate for a notification. All
+  release types count (full-length, EP, single, demo, split, live, compilation,
+  reissue). One Release is one band + title, whichever source has it (ADR-0018).
 - **Taste set** — the artists derived from the user's Spotify that define "my
   taste": the union of **top artists**, **playlist artists**, and **saved-album
   artists** (deliberately *not* followed artists), **minus everything the Genre
@@ -41,9 +42,9 @@ code, ADRs, and notifications. Don't drift to synonyms.
   Concert). Opt-in via `CONCERT_CITIES`; "near me" is a **list of cities**, because
   Eventim's geo filter is city-based, not a radius (ADR-0008).
 - **Feed** — one of the two independently switchable sources of Notifications:
-  the **release feed** (Metal Archives, on by default, off with
-  `RELEASES_ENABLED=false`) and the **concert feed** (Eventim, off by default, on
-  with `CONCERT_CITIES`). Both match against the same Taste and Similar sets, so
+  the **release feed** (Metal Archives plus the artists' Spotify releases,
+  ADR-0018; on by default, off with `RELEASES_ENABLED=false`) and the **concert
+  feed** (Eventim, off by default, on with `CONCERT_CITIES`). Both match against the same Taste and Similar sets, so
   the taste refresh runs whenever either feed is on (ADR-0009).
 - **Override** — a manual per-artist decision that beats the Genre gate (ADR-0011):
   **allow** (always passes, and is followed even if Spotify doesn't know the artist)

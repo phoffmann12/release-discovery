@@ -27,6 +27,9 @@ services:
       # Releases are on unless you set RELEASES_ENABLED=false in the stack's env-var
       # section, which gives you concerts-only (ADR-0009) — needs CONCERT_CITIES too.
       RELEASES_ENABLED: ${RELEASES_ENABLED:-true}
+      # Metal Archives window: this many days back (ADR-0018) to NOTIFY_LEAD_DAYS ahead.
+      MA_LOOKBACK_DAYS: ${MA_LOOKBACK_DAYS:-3}
+      NOTIFY_LEAD_DAYS: ${NOTIFY_LEAD_DAYS:-7}
       # Concerts (ADR-0008, opt-in): set CONCERT_CITIES in the stack's env-var section
       # to a comma-separated list of cities to enable. Empty = feature off.
       CONCERT_CITIES: ${CONCERT_CITIES:-}
